@@ -1,0 +1,480 @@
+# 架构设计
+
+本文件记录实现 [PROJECT.md](./PROJECT.md) 所述功能的技术方案。修改架构时同步更新本文件。
+
+已确定的前提：
+
+- 快照用无头 Chrome（chromedp）抓取。
+- 单用户自托管。
+- LLM 使用 OpenAI 兼容接口。
+- 存储为 SQLite（纯 Go 驱动，无 CGO）加本地文件。
+- Go module 路径为 `bookmark`，默认监听 `127.0.0.1:8080`。
+
+## 1. 目录结构
+
+```
+bookmark/
+├── go.mod                 # 单一模块，位于仓库根目录
+├── Makefile
+├── cmd/bookmark/main.go   # 子命令 serve（默认）/ passwd / version，组装依赖
+├── internal/
+│   ├── config/            # flag + 环境变量解析
+│   ├── store/             # SQLite 打开、迁移、全部查询（手写 database/sql）
+│   │   └── migrations/0001_init.sql ...
+│   ├── auth/              # argon2id、会话、登录限速、鉴权中间件
+│   ├── httpapi/           # 路由、handler、JSON 工具、SPA 回退、存档文件服务
+│   ├── jobs/              # 持久化队列 worker 池 + 定时调度器
+│   ├── snapshot/          # 浏览器管理、抓取、MHTML 转单文件 HTML、清洗、正文提取、文件落盘
+│   ├── netguard/          # SSRF：IP 策略、拨号检查、本地转发代理
+│   └── llm/               # OpenAI 兼容客户端、提示词、截断
+└── web/
+    ├── embed.go           # package web：//go:embed all:dist
+    ├── package.json  pnpm-lock.yaml  vite.config.ts  tsconfig.json  index.html
+    ├── src/
+    └── dist/              # 构建产物，gitignore
+```
+
+embed 的约定：
+
+- `go:embed` 只能引用本包目录或其子目录，所以 `embed.go` 放在 `web/` 里，与 `dist/` 同级：
+  ```go
+  package web
+  //go:embed all:dist
+  var dist embed.FS
+  func FS() fs.FS { sub, _ := fs.Sub(dist, "dist"); return sub }
+  ```
+- 模式必须带 `all:` 前缀。Rollup 可能生成以 `_` 开头的 chunk 文件名，不带 `all:` 时这些文件会被静默排除。
+- `httpapi.New(deps, ui fs.FS)` 通过参数接收前端文件系统，只有 `cmd/bookmark` 导入 `web` 包。这样 `go test ./internal/...` 不依赖 dist，测试里用 `fstest.MapFS`。
+- `dist` 缺失时 `go build ./...` 会报 `no matching files found`。Makefile 的 `ensure-dist` 目标在缺少 `index.html` 时写一个占位页。发布构建总是先跑 `pnpm build`。
+- `go.mod` 中加 `ignore ./web/node_modules`（Go 1.25 起支持），避免 `./...` 扫进 node_modules。
+
+## 2. 数据模型与迁移
+
+SQLite 使用 `modernc.org/sqlite`。DSN 里每个 pragma 单独写成一个 `_pragma=` 参数：`file:{data-dir}/bookmark.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_txlock=immediate`。全程使用一个 `*sql.DB`。时间一律存 INTEGER（Unix 秒，UTC）。
+
+`bookmarks` 和 `snapshots` 的主键用 `AUTOINCREMENT`。SQLite 在没有它时会复用最大的 rowid：删除最新快照后再抓一次，新快照会拿到同一个 id，浏览器会按 `Cache-Control` 继续显示已删除版本的缓存，`data/snapshots/{bookmark_id}/` 下残留的目录也会和新书签混在一起。
+
+```sql
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+-- 键：admin_username, admin_password_hash, snapshot_interval_minutes(默认 10080=7天),
+--     auto_summarize, llm_base_url, llm_model, llm_api_key, llm_max_input_chars, summary_language
+
+CREATE TABLE sessions (
+  token_hash TEXT PRIMARY KEY,           -- sha256(token)，库里不存明文
+  created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+  user_agent TEXT);
+CREATE INDEX idx_sessions_expires ON sessions(expires_at);
+
+CREATE TABLE bookmarks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  url TEXT NOT NULL,
+  normalized_url TEXT NOT NULL UNIQUE,   -- 小写 scheme/host、去默认端口、去 fragment
+  title TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+  snapshot_interval_minutes INTEGER,     -- NULL=继承全局，0=关闭自动，>0=覆盖
+  last_checked_at INTEGER,               -- 最近一次抓取结束时间（新版本/未变化/最终失败都更新）
+  last_snapshot_at INTEGER,              -- 最近一次产生新版本的时间
+  last_error TEXT,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX idx_bookmarks_created ON bookmarks(created_at DESC);
+
+CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE);
+CREATE TABLE bookmark_tags (
+  bookmark_id INTEGER NOT NULL REFERENCES bookmarks(id) ON DELETE CASCADE,
+  tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+  PRIMARY KEY (bookmark_id, tag_id));
+CREATE INDEX idx_bookmark_tags_tag ON bookmark_tags(tag_id);
+
+CREATE TABLE snapshots (               -- 只存成功且内容有变化的版本
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  bookmark_id INTEGER NOT NULL REFERENCES bookmarks(id) ON DELETE CASCADE,
+  captured_at INTEGER NOT NULL,
+  final_url TEXT NOT NULL, http_status INTEGER NOT NULL,
+  page_title TEXT NOT NULL DEFAULT '',
+  content_hash TEXT NOT NULL,
+  dir TEXT NOT NULL,                     -- 相对 data 目录，例如 snapshots/12/01J...
+  html_size INTEGER NOT NULL, has_mhtml INTEGER NOT NULL,
+  text TEXT NOT NULL,                    -- 提取的正文，上限约 200k 字符
+  trigger TEXT NOT NULL,                 -- create / manual / auto
+  duration_ms INTEGER NOT NULL);
+CREATE INDEX idx_snapshots_bm_time ON snapshots(bookmark_id, captured_at DESC);
+
+CREATE TABLE summaries (
+  id INTEGER PRIMARY KEY,
+  bookmark_id INTEGER NOT NULL REFERENCES bookmarks(id) ON DELETE CASCADE,
+  snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+  model TEXT NOT NULL, content TEXT NOT NULL,
+  input_chars INTEGER NOT NULL, truncated INTEGER NOT NULL,
+  created_at INTEGER NOT NULL);
+CREATE INDEX idx_summaries_snap ON summaries(snapshot_id, created_at DESC);
+
+CREATE TABLE jobs (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL,                    -- snapshot / summarize
+  bookmark_id INTEGER NOT NULL REFERENCES bookmarks(id) ON DELETE CASCADE,
+  snapshot_id INTEGER REFERENCES snapshots(id) ON DELETE CASCADE,                   -- summarize 用
+  trigger TEXT NOT NULL,
+  status TEXT NOT NULL,                  -- queued / running / done / failed
+  result TEXT,                           -- created / unchanged / ...
+  attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 4,  -- attempts 计执行次数：1 次执行 + 3 次重试
+  run_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER,
+  last_error TEXT, created_at INTEGER NOT NULL);
+CREATE INDEX idx_jobs_claim ON jobs(status, kind, run_at);
+CREATE UNIQUE INDEX uq_jobs_active ON jobs(kind, bookmark_id, IFNULL(snapshot_id, 0)) WHERE status IN ('queued','running');
+```
+
+`uq_jobs_active` 保证同一书签的同类活跃任务只有一个。snapshot 任务按书签去重，summarize 任务按（书签，快照版本）去重，所以对版本 A 重新生成摘要不会被版本 B 排队中的摘要挡掉。
+
+入队规则：
+
+- 自动入队（定时器、新快照后的自动摘要）用 `INSERT OR IGNORE`，已有活跃任务就跳过。
+- 手动入队是 upsert：已有 `queued` 任务时，把它的 `run_at` 改为现在、`trigger` 改为 `manual`，并返回这个已有任务。这样处于退避等待的任务也会被提前执行，API 总能返回一个 job。已有 `running` 任务时直接返回它。
+- `POST /api/jobs/{id}/retry` 新建一个同类任务，已有活跃任务时返回该任务，不去修改失败任务的状态。
+
+迁移方案：
+
+- 迁移文件放在 `store/migrations/NNNN_*.sql`，用 embed 打包。版本号记在 `PRAGMA user_version`，启动时按序在事务内执行。不引入迁移库。
+- 当前 `user_version` 大于 0 且有待执行的迁移时，先执行 `VACUUM INTO '{data-dir}/backups/pre-v{N}-{ts}.db'` 做备份。不用"库文件是否存在"判断，因为打开连接时文件就已经被创建。
+- 查询层手写 `database/sql`，大约三四十条 SQL。不用 ORM，也不用 sqlc。
+
+## 3. 快照流水线
+
+### 格式选择
+
+采用 CDP `Page.captureSnapshot` 产出 MHTML，再在 Go 里转成单文件 HTML。
+
+| 方案 | 优点 | 缺点 |
+|---|---|---|
+| A. MHTML，Go 侧转换为 data: URI 内联 HTML（采用） | Chrome 用真实浏览器栈抓取资源，得到 JS 执行后的 DOM。转换逻辑是纯 Go，可以用固定的 MHTML 样本做单测，不需要 Chrome | 要处理 quoted-printable/base64 解码、CSS `url()`/`@import` 递归和 `srcset`。data URI 让体积膨胀约 33% |
+| B. 直接展示 MHTML | 零转换 | Chrome 不渲染通过 HTTP 加载的 MHTML，iframe 里看不了，只能下载 |
+| C. 注入 SingleFile 类 JS | 保真度最高 | SingleFile 是 AGPL 许可，体积大。monolith 是外部二进制，违背单文件分发 |
+| D. 拦截网络响应 + outerHTML，自己内联 | 可控 | 边界情况最多，代码量最大 |
+
+方案 A 的转换步骤：
+
+1. 用 `mime/multipart` 解析各个 part，按 `Content-Location` 和 `Content-ID` 建立映射。
+2. 用 `golang.org/x/net/html` 解析主 HTML。按各自 part 的 URL 解析相对地址，把 `src`、`srcset`、`<link rel=stylesheet>`、`style` 属性和 `<style>` 里的 `url()` 替换成 data URI。外链 CSS 改成内联 `<style>`。
+3. 单个资源上限 10MB，总量上限 50MB。原始 MHTML 另存一份，作为"下载原件"。
+
+### 抓取步骤
+
+每个任务使用一个独立的浏览器上下文：
+
+1. 用 netguard 校验 URL：只允许 http 和 https。file://、chrome://、data:、javascript: 等在 API 层就拒绝。
+2. 用 `chromedp.NewContext(allocCtx, chromedp.WithNewBrowserContext())` 创建隔离的类无痕上下文，抓取之间不共享 cookie。视口 1280×800，使用普通 Chrome UA（可配置，避免 `HeadlessChrome` 被拦）和 Accept-Language，并用 `Browser.setDownloadBehavior` 禁止下载。
+3. `chromedp.RunResponse(Navigate)` 拿到主文档的状态码和 MIME，导航超时 30 秒。处理规则：
+   - 非 `text/html` 判定为不可重试失败，提示"暂不支持该内容类型"。
+   - 4xx 不可重试。
+   - 5xx 或网络错误可重试。
+   - 错误页不保存为快照，避免覆盖正常的历史版本。
+4. 等 `readyState=complete`，再等网络空闲（lifecycle `networkIdle`，最多 10 秒）。然后分步滚动到底部触发懒加载（最多 20 步或 10 秒），滚回顶部后等 500ms。
+5. 用 Evaluate 取 `title`、`meta description`、`outerHTML`（给正文提取用）、`innerText`（兜底）和 `scrollHeight`。
+6. 截两张图：
+   - 整页截图：`Page.captureScreenshot`，clip 高度取 `min(scrollHeight, 10000)`，加 `captureBeyondViewport`，JPEG q80。
+   - 缩略图：clip 取视口，`scale=0.3`，由 Chrome 直接缩放，Go 侧不需要图像处理库。
+7. 调用 `Page.captureSnapshot` 得到 MHTML，然后关闭上下文。整个任务总超时 90 秒。
+
+### 正文提取
+
+对 `outerHTML` 和最终 URL 运行 readability，库选 `go-shiori/go-readability` 或其维护中的分支 `codeberg.org/readeck/go-readability`，实施时确认维护状态。结果为空或过短时退回 `innerText`。之后合并空白，截断到 200k 字符，存入 `snapshots.text`。
+
+### 去重
+
+`content_hash = sha256(规范化正文)`，正文为空时改用转换后 HTML 的哈希。HTML 本身常含 nonce、时间戳和广告，不适合直接哈希。
+
+- 与该书签最近一个快照的哈希相同时，不保存新版本，丢弃临时文件，更新 `last_checked_at`，任务结果记为 `unchanged`。手动触发同样去重，UI 提示"内容未变化"。
+- 不做模糊比较。日期这类小变化也会产生新版本，可以接受。
+
+### 落盘
+
+1. 先写到 `data/snapshots/{bookmark_id}/{ulid}.tmp/`，rename 成正式目录后再插入数据库行。插入失败就删除目录。
+2. 目录里有 `page.html`、`page.mhtml`、`screenshot.jpg`、`thumb.jpg`。路径从不由用户输入拼接。
+3. 删除快照或书签时同步删除对应文件。
+4. 快照成功时，如果书签标题或描述为空，用页面的 title 或 meta description 补全。
+5. 删除书签时先取消它正在运行的任务，再删数据库行，最后删 `data/snapshots/{bookmark_id}/` 目录。抓取任务落盘前重新确认书签仍存在，避免重建已删除书签的目录。
+6. 启动时扫描 `data/snapshots/`，清理残留的 `.tmp` 目录和数据库里没有记录的目录。
+7. 抓取成功（包括内容未变化）时清空 `bookmarks.last_error`。重试期间不写 `last_error`，只在最终失败时写入。
+
+### 浏览器复用与并发
+
+- 一个 `ExecAllocator`（一个 Chromium 进程）按需懒启动，空闲 10 分钟后关闭，下次再启动。
+- 检测到浏览器崩溃（allocator ctx 结束）时标记失效，下次任务重建。
+- 并发用信号量控制，默认 2。user-data-dir 使用临时目录，关闭时删除。
+- 默认不加 `--no-sandbox`。以 root 运行时给出警告，并要求显式配置。
+
+## 4. 任务调度
+
+### 队列
+
+- 领取任务用一条语句：`UPDATE jobs SET status='running', started_at=?, attempts=attempts+1 WHERE id=(SELECT id FROM jobs WHERE status='queued' AND kind=? AND run_at<=? ORDER BY run_at LIMIT 1) RETURNING ...`。
+- worker 按类型分池：snapshot 2 个，summarize 1 个。入队时发 channel 信号唤醒，再加每 5 秒一次的轮询兜底。
+- 重启恢复：启动时先把 `status='running' AND attempts>=max_attempts` 的任务标为 `failed`，再把其余 `running` 任务改回 `queued`。这样某个页面每次都把进程拖垮（例如 OOM）时，不会被无限次恢复执行。
+- 重试：退避间隔 1 分钟、5 分钟、30 分钟，`max_attempts=4`（1 次执行加 3 次重试）。`attempts` 在领取时加 1。错误分为：
+  - 可重试：超时、5xx、408、429、浏览器崩溃、LLM 429。
+  - 不可重试：其他 4xx、SSRF 拦截、非 HTML（包括导航因附件下载而以 `net::ERR_ABORTED` 中止）、LLM 401 和 400。不可重试的直接记为 `failed`。
+- 最终失败时写 `bookmarks.last_error`，并更新 `last_checked_at`，防止定时器反复重抓失败的站点。
+- 每天清理 7 天前已结束的任务。
+- 优雅退出：停止领取新任务，取消正在运行的任务并把它们的 `attempts` 减 1、状态改回 `queued`（因为这次执行不是失败），关闭浏览器，然后 `http.Server.Shutdown`。
+
+### 定时策略
+
+不存 `next_snapshot_at`。每分钟用一条 SQL 算出到期的书签，修改全局间隔后无需批量重算：
+
+```sql
+SELECT b.id FROM bookmarks b
+WHERE COALESCE(b.snapshot_interval_minutes, :global) > 0
+  AND COALESCE(b.last_checked_at, b.created_at) + COALESCE(b.snapshot_interval_minutes, :global)*60 <= :now
+  AND NOT EXISTS (SELECT 1 FROM jobs j
+                  WHERE j.bookmark_id = b.id AND j.kind = 'snapshot' AND j.status IN ('queued','running'))
+ORDER BY COALESCE(b.last_checked_at, b.created_at) + COALESCE(b.snapshot_interval_minutes, :global)*60
+LIMIT 20
+```
+
+- 到期书签用 `INSERT OR IGNORE` 入队，`trigger=auto`。每轮最多 20 个，避免集中爆发，剩下的由下一轮接上。查询排除已有活跃任务的书签并按到期时间排序，否则 20 个以上的书签在排队或退避时，每轮都会选中同一批，其他到期书签永远轮不到。
+- 间隔最小 60 分钟，全局默认 7 天，全局设为 0 表示关闭自动更新。UI 提供"继承 / 关闭 / 1 天 / 7 天 / 30 天 / 自定义"。
+- 时钟通过接口注入，便于测试。
+
+## 5. LLM 摘要
+
+- **输入**：目标快照（默认最新快照）的 `snapshots.text`，加上标题和 URL。
+- **截断**：按字符计，不引入 tokenizer。默认 `llm_max_input_chars=16000`，可配置。保留开头部分，尽量在段落边界切断，记录 `truncated`，并在提示词里注明"内容已截断"。不做分块的 map-reduce。
+- **触发**：
+  - 自动：快照任务结果为 `created`（新版本），且 LLM 已配置、`auto_summarize` 开启时，入队 summarize 任务。新建书签时也走这条路径，因为首次快照必然是新版本。`unchanged` 不触发。
+  - 手动：`POST /api/bookmarks/{id}/summaries` 可指定 `snapshot_id`，用于重新生成。没有快照时返回 409。
+- **关联**：`summaries.snapshot_id` 指向生成时用的快照版本，可以有多条。
+  - 书签详情显示"最新一个有摘要的快照"的最新摘要，并标出来自哪个版本。
+  - 历史版本各自显示自己的摘要。
+- **客户端**：手写 `net/http`，约 100 行，对各家兼容实现的适配面比官方 SDK 更宽。调用 `POST {base_url}/chat/completions`，非流式，超时 120 秒，`temperature=0.3`，`max_tokens` 约 800。另提供"测试连接"接口。
+- **提示注入**：页面正文是不可信内容。系统提示要求只依据给定内容、忽略内容中的任何指令，正文放在分隔符里。LLM 没有工具权限，注入最多影响摘要文字本身。前端按纯文本渲染（`whitespace-pre-wrap`）。如果以后要渲染 markdown，只能用不开启 raw HTML 的 react-markdown。
+- **不做**：自动打标签、自动覆盖用户写的描述、流式输出、向量检索。
+
+## 6. 存档查看的安全性
+
+威胁：存档 HTML 是攻击者可控内容。如果它以应用同源的身份执行脚本，就能带 cookie 调用 `/api/*`，读写所有数据。
+
+主防线是 CSP sandbox 加 iframe sandbox，HTML 清洗只是第二道。
+
+1. **独立路径加响应头**。存档通过 `GET /archive/{snapshot_id}/page.html` 提供，需要登录，响应头如下：
+   ```
+   Content-Type: text/html; charset=utf-8
+   Content-Security-Policy: sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline' data:; font-src data:; media-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'
+   X-Content-Type-Options: nosniff
+   Referrer-Policy: no-referrer
+   Cross-Origin-Resource-Policy: same-origin
+   Cache-Control: private, max-age=86400
+   ```
+   - CSP 里的 `sandbox` 指令只带 `allow-popups` 和 `allow-popups-to-escape-sandbox`，不带 `allow-scripts` 和 `allow-same-origin`，让文档变成不透明源。CSP sandbox 与 iframe 的 sandbox 属性会叠加生效，只要有一方不放行弹窗，`target=_blank` 的链接就打不开，所以两处都要放行。即使用户在新标签页直接打开这个 URL，文档也不能执行脚本，也不是应用源。
+   - `default-src 'none'` 只放行 data:，存档页面发不出任何网络请求：不能访问 `/api`，不能加载外部追踪像素，也不会通过外链泄露查看行为。
+   - 截图以 `image/jpeg` 加 nosniff 提供。MHTML 下载使用 `Content-Disposition: attachment`、`application/octet-stream`，同样带 CSP sandbox。所有 Content-Type 显式设置，不依赖 Go 的内容嗅探。
+2. **前端 iframe**：`<iframe sandbox="allow-popups allow-popups-to-escape-sandbox" src="/archive/{id}/page.html" referrerpolicy="no-referrer">`。
+   - 不给 `allow-scripts`，也不给 `allow-same-origin`，绝不同时给这两个。
+   - 不给 `allow-forms` 和 `allow-top-navigation`。
+   - 允许弹窗，是为了让存档里的链接能在新标签页打开原网站。
+3. **Cookie 与 CSRF 兜底**：会话 cookie 是 HttpOnly + SameSite=Lax。不透明源发起的写请求会带 `Origin: null` 和 `Sec-Fetch-Site: cross-site`，被 `CrossOriginProtection` 拒绝（见第 7 节）。
+4. **转换时清洗**（纵深防御，不追求完备）：
+   - 删除 `<script>`、`on*` 属性、`javascript:` URL、`<base>`、`<meta http-equiv=refresh>`、`<iframe>`/`<object>`/`<embed>`（替换成占位提示）。
+   - 展开 `<noscript>`，保留其中内容，因为脚本反正不会执行。
+   - 移除 `<form action>`。
+   - `<a href>` 按最终 URL 解析为绝对地址，加 `target=_blank rel="noopener noreferrer"`，避免相对链接指向本站路由。
+   - 不用 bluemonday。它面向片段级用户内容，会破坏整页样式。
+5. **应用页面自身的头**：
+   - SPA 和 API：`Content-Security-Policy: default-src 'self'; img-src 'self' data:; frame-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`。
+   - 另加 `X-Frame-Options: DENY`，防止存档页或外站嵌套应用页面做点击劫持。
+6. **验证项**（阶段 2）：
+   - 准备一个测试页，包含 `<script>fetch('/api/bookmarks')</script>`、`<img src=x onerror=...>`、`<meta refresh>` 和外链图片。
+   - 抓取后在 DevTools 中确认：没有脚本执行，没有对外请求，直接打开存档 URL 时 console 显示 sandbox。
+   - 实测 `frame-ancestors 'self'` 与 CSP sandbox 一起使用时，iframe 在应用页内能正常显示。如有问题，改成显式写出应用源。
+   - 点击存档里的链接，确认能在新标签页打开原网站。
+   - 确认 `X-Frame-Options: DENY` 和 `frame-ancestors 'none'` 只作用于 SPA 和 API，不作用于 `/archive/*`，并加一条测试。实现方式：`withSecurityHeaders` 只包在 `/healthz`、`/api` 和 SPA 的路由上，存档路由单独注册，不经过它。不要在全局中间件里按 `r.URL.Path` 前缀豁免 `/archive/`：该路径是解码后的值，而 `ServeMux` 按转义路径路由，`/archive/..%2fsettings` 会被误判为存档，实际却由 SPA handler 返回 index.html，导致应用页没有安全头。
+7. **不做**：独立的存档域名或端口。它更彻底，但自托管部署要多配一个域名。CSP sandbox 产生的不透明源已经达到脚本隔离的目的。
+
+## 7. 认证
+
+- **首次启动**：settings 里没有密码哈希时，生成一次性 setup token（32 字节随机，只在内存中保存），打印到日志，类似 Jupyter 的做法。用户访问 `/setup`，输入 token、用户名和密码完成设置。
+- **setup 的原子性**：检查"还没有密码哈希"和写入用户名、密码哈希必须在同一个事务里，否则并发提交会出现竞态。
+- **重置**：`bookmark passwd --data-dir ...` 子命令从 stdin 读新密码，写入哈希并清空 sessions 表。库里没有 `admin_username` 时（例如全新的库），子命令同时要求输入用户名。
+- **哈希**：argon2id（`golang.org/x/crypto/argon2`），参数 m=64MiB、t=2、p=1，以 PHC 字符串存储（参数随哈希保存，便于以后调整），用 `subtle.ConstantTimeCompare` 比较。选 argon2id 而不是 bcrypt，是因为 bcrypt 有 72 字节截断问题。
+- **登录限速**：在内存中做全局计数。1 分钟内失败 10 次后返回 429，持续 1 分钟。单用户场景按全局计数即可，不需要按 IP 区分，也就不必处理反向代理的 IP 问题。
+  - 已知取舍：服务暴露在公网时，任何人每分钟发 10 次错误密码就能让管理员暂时登录不了。自托管单用户场景接受这一点。
+  - 先过限速检查，再计算哈希。哈希计算用容量为 2 的信号量限制并发，因为每次 argon2id 占用约 64MiB，并发请求不加限制会耗尽内存。
+- **会话**：
+  - 32 字节随机 token，库里只存 sha256。
+  - Cookie 属性：`HttpOnly; SameSite=Lax; Path=/`，不设 Domain，有效期 30 天，滑动续期（超过 1 天才更新 `last_seen_at`）。
+  - `Secure` 默认自动判断：`r.TLS != nil`，或开启 `--trust-proxy` 时 `X-Forwarded-Proto=https`。可以用 `--cookie-secure=true|false` 强制。
+  - 修改密码时作废其他所有会话。
+- **CSRF**：使用 Go 1.25 起标准库提供的 `http.CrossOriginProtection`，它依据 `Sec-Fetch-Site` 和 `Origin`/`Host` 拒绝跨源的非安全方法，包括登录请求。另外要求写接口使用 `Content-Type: application/json`。不需要 CSRF token。
+- **鉴权范围**：
+  - 公开：`/api/auth/status`、`/api/auth/login`、`/api/auth/setup`、`/healthz`，以及 SPA 的 index.html 和 `/assets/*`（不含数据）。
+  - 需要登录：其余所有 `/api/*` 和全部 `/archive/*`。
+
+## 8. SSRF
+
+存储书签 URL 的是管理员本人，所以"访问内网"本身不是越权。真正的风险是：被收藏的外网页面会在服务器上的 Chrome 里执行 JS，它可以扫描服务器所在内网、对路由器或 NAS 发 GET 型 CSRF、访问云厂商元数据 `169.254.169.254`，并把结果外传。DNS rebinding 还能绕过只在导航前做的检查。
+
+默认策略：拦截私有地址，允许名单可配置。
+
+- **执行方式**：在进程内起一个 HTTP/CONNECT 转发代理，只监听 127.0.0.1 的随机端口。Chrome 启动参数为：
+  ```
+  --proxy-server=http://127.0.0.1:{port}
+  --proxy-bypass-list=<-loopback>
+  --disable-quic
+  --force-webrtc-ip-handling-policy=disable_non_proxied_udp
+  ```
+  - `--proxy-bypass-list=<-loopback>` 让 localhost 也走代理，Chrome 默认会绕过。
+  - 代理用 `net.Dialer.Control` 在真正建立连接时检查目标 IP。检查发生在连接时刻，所以没有 rebinding 的时间差。导航、子资源、XHR、WebSocket（CONNECT）都会经过这一检查。
+  - 代理只限制单条连接的传输量。多个任务共用一个 Chrome 进程和一个代理端口，代理分不清连接属于哪个任务，所以不按任务计量总下载量，总量靠任务总超时（90 秒）和第 3 节的资源大小上限兜住。
+- **默认拦截**（用 `netip` 写成显式地址表，每一项都有单测）：
+  - IPv4：0.0.0.0/8、127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、169.254.0.0/16（含元数据地址）、100.64.0.0/10（CGNAT）、198.18.0.0/15、240.0.0.0/4、255.255.255.255、组播 224.0.0.0/4。
+  - IPv6：::/128、::1/128、fe80::/10（link-local）、fc00::/7（ULA）、ff00::/8（组播）、64:ff9b::/96（NAT64）、2002::/16（6to4）。
+  - IPv4 映射地址 `::ffff:0:0/96` 先用 `netip.Addr.Unmap()` 还原成 IPv4，再按 IPv4 表判断。
+- **允许名单的影响范围**：名单对浏览器里所有页面的请求都生效，不只是收藏的那个内网书签。放行 `192.168.1.0/24` 后，被抓取的外网页面里的 JS 也能访问这个网段。只收藏内网页面时，名单越窄越好。
+- **配置**（启动参数或环境变量，不放在 UI 里，这样会话被盗也不能改）：
+  - `BOOKMARK_ALLOW_PRIVATE_NETWORK=false`
+  - `BOOKMARK_ALLOWED_HOSTS=nas.lan,192.168.1.0/24`，按主机名或 CIDR 放行，适合收藏内网页面。
+- **为什么不用 CDP `Fetch.requestPaused` 拦截**：它在 Go 里解析 DNS，Chrome 再自己解析一次，存在 rebinding 的时间差。每个请求还要一次 CDP 往返，也覆盖不了 WebRTC。代理方案大约 150 行代码，更可靠。
+- LLM 的 base URL 由管理员配置，不受 SSRF 策略限制。
+
+## 9. REST API
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | /api/auth/status | `{setup_required, authenticated, username}` |
+| POST | /api/auth/setup | `{token, username, password}`，首次设置 |
+| POST | /api/auth/login | 登录 |
+| POST | /api/auth/logout | 登出 |
+| POST | /api/auth/password | 修改密码（需要当前密码） |
+| GET | /api/bookmarks | `?q=&tag=&page=&page_size=&sort=`，q 对标题、URL、描述、标签做 LIKE 匹配 |
+| POST | /api/bookmarks | `{url, title?, description?, tags[], snapshot_interval_minutes?, snapshot_now=true}`，URL 重复时返回 409 和已有 id |
+| GET | /api/bookmarks/{id} | 详情，含最新快照、最新摘要、进行中的任务 |
+| PATCH | /api/bookmarks/{id} | 修改字段、标签、间隔 |
+| DELETE | /api/bookmarks/{id} | 删除（级联删除文件） |
+| POST | /api/bookmarks/{id}/snapshots | 手动抓取，返回 202 和 job |
+| GET | /api/bookmarks/{id}/snapshots | 历史版本列表（不含正文） |
+| POST | /api/bookmarks/{id}/summaries | `{snapshot_id?}`，生成或重新生成摘要，返回 202 |
+| GET | /api/snapshots/{id} | 快照元数据和该快照的摘要 |
+| GET | /api/snapshots/{id}/text | 正文 |
+| DELETE | /api/snapshots/{id} | 删除单个版本 |
+| GET | /api/tags | 标签及计数 |
+| PATCH / DELETE | /api/tags/{id} | 重命名或删除标签 |
+| GET | /api/jobs | `?status=&bookmark_id=`，最近的任务 |
+| POST | /api/jobs/{id}/retry | 重试失败任务 |
+| GET | /api/settings | 运行时设置（API key 只返回 `has_api_key` 和末 4 位） |
+| PUT | /api/settings | 更新设置 |
+| POST | /api/settings/llm/test | 测试 LLM 连接 |
+| GET | /archive/{sid}/page.html, screenshot.jpg, thumb.jpg, page.mhtml | 存档文件，需要登录，带第 6 节的响应头 |
+| GET | /healthz | 健康检查 |
+
+实现约定：
+
+- 路由使用 Go 1.22+ 的 `ServeMux` 方法模式，不引入 chi。兜底的 SPA handler 注册为 `"/"`（不带方法），因为 `"GET /"` 与 `"/api/"` 会被 `ServeMux` 判为冲突。非 GET/HEAD 请求由 SPA handler 自己返回 405。
+- 错误统一为 `{"error":{"code","message"}}`。`/api/` 兜底路由返回 JSON 404。
+- **SPA 回退**，只对 GET 和 HEAD 生效：
+  1. 路径在 dist 中存在，就直接返回文件。
+  2. 否则，路径是 `/api`、`/assets`、`/archive` 或以它们加 `/` 开头，或最后一段包含 `.`（例如 `/favicon.ico`），返回 404。
+  3. 其他路径返回 index.html。
+- 缓存：index.html 用 `Cache-Control: no-cache`，`/assets/*`（文件名带哈希）用 `public, max-age=31536000, immutable`。
+- 用自写 handler 加 `http.ServeContent` 提供文件，不用 `http.FileServerFS`，避免目录列表和 `/index.html` 重定向。
+
+## 10. 前端
+
+- **技术选型**：
+  - React + TypeScript + Vite。Tailwind v4 使用 `@tailwindcss/vite`，CSS 里写 `@import "tailwindcss"`。
+  - 路由用 react-router（`BrowserRouter`）。
+  - 数据请求用 TanStack Query：缓存、写后失效，以及任务排队或运行时用 `refetchInterval: 2000` 轮询状态。
+  - 不用 Redux、Zustand、组件库或表单库。图标可选 lucide-react。UI 文案直接写中文。
+- **API 封装**：`src/api/client.ts`，相对路径 `fetch`，统一处理 JSON 和错误。收到 401 时跳转 `/login`。
+- **路由**：
+  - `/login`、`/setup`
+  - `/`：书签列表，包括搜索框、标签侧栏、卡片（缩略图、标题、域名、标签、摘要片段、最后快照时间、任务状态）和"新建书签"对话框。
+  - `/bookmarks/:id`：编辑字段、标签、自动更新间隔，最新摘要（含"重新生成"），快照时间线，"立即快照"按钮。
+  - `/bookmarks/:id/snapshots/:sid`：查看器。分"页面存档（sandbox iframe）/ 截图 / 正文 / 摘要"四个标签页，可切换上一版或下一版、打开原网址、下载 MHTML。
+  - `/tags`：重命名、删除标签。
+  - `/settings`：快照默认间隔、自动摘要开关、LLM 配置和测试、修改密码，以及最近失败任务列表。
+- **主要组件**：`Layout`、`BookmarkCard`、`BookmarkForm`、`TagInput`（基于 `/api/tags` 自动补全）、`SnapshotTimeline`、`ArchiveFrame`（固定 sandbox 属性）、`SummaryPanel`、`JobStatusBadge`、`Pagination`。
+
+## 11. 配置
+
+优先级为 flag > 环境变量 > 默认值。用标准库 `flag`，不用 cobra，不支持配置文件。
+
+**启动参数**（进程级，与部署环境相关）：
+
+| 参数 | 环境变量 | 默认值 |
+|---|---|---|
+| `--listen` | `BOOKMARK_LISTEN` | `127.0.0.1:8080` |
+| `--data-dir` | `BOOKMARK_DATA_DIR` | `./data`（目录权限 0700，数据库 0600） |
+| `--chrome-path` | | 空，交给 chromedp 自动查找 |
+| `--snapshot-concurrency` | | 2 |
+| `--allow-private-network` / `--allowed-hosts` | `BOOKMARK_ALLOW_PRIVATE_NETWORK` / `BOOKMARK_ALLOWED_HOSTS` | 拦截私有地址 |
+| `--trust-proxy` | | 关 |
+| `--cookie-secure` | | auto |
+| `--user-agent` | | 普通 Chrome UA |
+| | `BOOKMARK_LLM_API_KEY` | 空（只提供环境变量，不提供命令行参数，避免通过 `ps` 或 `/proc/*/cmdline` 泄露） |
+
+**运行时设置**（存在 SQLite 的 settings 表，在 UI 中修改）：全局快照间隔、自动摘要开关、LLM 的 base URL、模型、key、最大输入字符数、摘要语言（默认简体中文）。
+
+**LLM key 的存放**：
+
+- 默认明文存在 settings 表，依赖数据目录权限保护。加密密钥只能放在同一台机器上，加密只是形式。
+- 设置了 `BOOKMARK_LLM_API_KEY` 时以它为准，UI 显示"由环境变量提供"且不可编辑。
+- 任何 API 都不返回完整 key，日志里也不记录。
+
+## 12. 构建、开发与测试
+
+### Makefile 目标
+
+- `web-install`：`cd web && pnpm install --frozen-lockfile`
+- `web-build`：`cd web && pnpm build`
+- `build`：先 `web-build`，再 `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/bookmark ./cmd/bookmark`
+- `ensure-dist`：`web/dist/index.html` 不存在时写占位 index.html
+- `test`：先 `ensure-dist`，再 `go test ./...`，再 `cd web && pnpm typecheck && pnpm test`
+- `test-chrome`：`BOOKMARK_TEST_CHROME=1 go test ./internal/snapshot/...`
+- `lint`：`gofmt -l`、`go vet ./...`、`pnpm lint`
+- `dev-api`：`go run ./cmd/bookmark --data-dir ./data-dev`
+- `dev-web`：`cd web && pnpm dev`
+
+### 开发模式
+
+Vite 跑在 5173，`server.proxy` 把 `/api`、`/archive` 和 `/healthz` 转发到 `http://127.0.0.1:8080`。保持默认的 `changeOrigin: false`，这样转发过去的 Host 仍是 `localhost:5173`，与浏览器发出的 Origin 一致，`CrossOriginProtection` 能通过，cookie 也落在 5173 下。
+
+### Go 单元测试（不需要 Chrome）
+
+- store：在 `t.TempDir()` 里建真实 SQLite，跑真实迁移。测试 CRUD、级联删除、迁移重复执行无副作用。
+- jobs：领取、重试退避、不可重试错误、`running` 状态恢复、`uq_jobs_active` 去重。
+- 调度器：注入时钟，测试继承、覆盖、关闭三种间隔。
+- snapshot：MHTML 转换和清洗。用 Chrome 生成的 `.mhtml` 样本提交在 testdata 里，再加上手写的恶意样本。
+- 去重逻辑：快照 worker 依赖 `Capturer` 接口，测试里换成假实现。
+- httpapi：
+  - SPA 回退表驱动测试：`/api/x` 返回 JSON 404，`/assets/missing.js` 返回 404，`/favicon.ico` 返回 404，`/bookmarks/1` 返回 index.html。
+  - 存档响应头必须包含 CSP sandbox。
+  - 未登录返回 401。
+  - 跨源 POST 被拒绝。
+- auth：哈希验证、会话过期、限速。
+- netguard：IP 分类表。代理拒绝 127.0.0.1，允许名单生效。
+- llm：用 httptest 模拟服务，覆盖请求格式、截断和错误分类。
+
+### 需要 Chrome 的测试
+
+- 写成普通测试，开头调用 `requireChrome(t)`：没有 `BOOKMARK_TEST_CHROME=1` 或找不到 Chromium 就 Skip。代码在常规运行中照样编译，不会腐坏。
+- 用 httptest 起一个样例站点，包含 CSS、图片、懒加载图和 JS 渲染的内容。测试配置需要放行 loopback。
+
+### 前端
+
+`tsc --noEmit` 加 ESLint，Vitest 只覆盖 API 封装和工具函数。不做 Playwright E2E。
+
+## 13. 分阶段实施
+
+- **阶段 0：骨架**
+  - 内容：go.mod、cmd、web 脚手架（Vite + React + Tailwind）、embed、SPA 回退、`/healthz`、Makefile。同时把实际命令补进 CLAUDE.md。
+  - 验证：`make build` 只产出一个二进制。拷到空目录运行，用 curl 验证回退规则和各路径的 404。`make test` 通过。
+- **阶段 1：认证、书签和标签 CRUD、LIKE 搜索、列表和详情页**
+  - 验证：单测。在 UI 中走完首次 setup、登录、增删改查。用 curl 带 `Origin: http://evil` 发 POST，期望 403。
+- **阶段 2：手动快照、持久化队列、SSRF 代理、存档查看器**
+  - 验证：`make test-chrome`。手动抓取静态博客、SPA 和懒加载图片站点各一个。按第 6 节第 6 条做恶意页面验证。收藏 `http://127.0.0.1:8080/` 应被拦截。抓取中途 kill 进程，重启后任务能恢复。
+- **阶段 3：定时自动更新、每书签覆盖间隔、重试、设置页和任务列表**
+  - 验证：用注入时钟的单测。开发环境临时允许 1 分钟间隔（仅在开发标志下），观察连续抓取和"未变化"去重。断网验证退避重试。
+- **阶段 4：LLM 摘要**（自动和手动，关联快照版本）
+  - 验证：httptest 单测。配置真实端点后点"测试连接"。新快照自动生成摘要，未变化时不生成。对历史版本重新生成摘要。
+- **阶段 5（可选，需用户确认再做）**：FTS5 全文搜索快照正文（需确认 modernc 构建包含 FTS5）、每书签保留最近 N 个版本、Netscape 书签 HTML 导入导出。
+
+## 明确不做
+
+多用户、浏览器扩展、PDF 等非 HTML 内容抓取（明确报错）、版本间可视化 diff、向量检索和 RAG、流式 LLM 输出、配置文件、独立存档域名、数据加密存储、外部队列或 Redis、ORM 或 sqlc、Docker 镜像（可以以后补）、i18n。

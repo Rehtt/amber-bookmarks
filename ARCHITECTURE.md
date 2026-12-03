@@ -57,7 +57,8 @@ SQLite 使用 `modernc.org/sqlite`。DSN 里每个 pragma 单独写成一个 `_p
 ```sql
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
 -- 键：admin_username, admin_password_hash, snapshot_interval_minutes(默认 10080=7天),
---     auto_summarize, llm_base_url, llm_model, llm_api_key, llm_max_input_chars, summary_language
+--     auto_summarize, llm_base_url, llm_model, llm_api_key, llm_max_input_chars, summary_language,
+--     summary_prompt（空表示用内置默认任务说明）
 
 CREATE TABLE sessions (
   token_hash TEXT PRIMARY KEY,           -- sha256(token)，库里不存明文
@@ -207,12 +208,13 @@ CREATE UNIQUE INDEX uq_jobs_active ON jobs(kind, bookmark_id, IFNULL(snapshot_id
 ### 队列
 
 - 领取任务时将当时的书签 URL 写入 `jobs.capture_url`，与标记 running、递增 attempts 在同一条语句中完成。写入成功、失败、退避或中断结果时，在事务内比较当前书签 URL 与原始 URL。地址变化就将同一任务放回队列，清空旧错误、开始时间和尝试次数，并将 run_at 设为现在。重启恢复先做同样的判断。领取 SQL 示意：`UPDATE jobs SET status='running', started_at=?, attempts=attempts+1, capture_url=(SELECT url FROM bookmarks WHERE id=jobs.bookmark_id) WHERE id=(SELECT id FROM jobs WHERE status='queued' AND kind=? AND run_at<=? ORDER BY run_at LIMIT 1) RETURNING ...`。
-- 当前启动 snapshot worker 池；摘要在阶段 4 接入。入队时发 channel 信号唤醒，再加每 5 秒一次的轮询兜底。
+- snapshot 和 summarize 各有独立的 worker 池和唤醒 channel：snapshot 池大小由 `--snapshot-concurrency` 决定，summarize 池固定 1 个，没有命令行参数。摘要排队不会占用抓取并发，反之亦然。`Summarizer` 未提供时不启动 summarize 池。入队时发 channel 信号唤醒，再加每 5 秒一次的轮询兜底。
 - 重启恢复：启动时先把 `status='running' AND attempts>=max_attempts` 的任务标为 `failed`，再把其余 `running` 任务改回 `queued`。这样某个页面每次都把进程拖垮（例如 OOM）时，不会被无限次恢复执行。
 - 重试：退避间隔 1 分钟、5 分钟、30 分钟，`max_attempts=4`（1 次执行加 3 次重试）。`attempts` 在领取时加 1。错误分为：
   - 可重试：超时、5xx、408、429、浏览器崩溃、LLM 429。
-  - 不可重试：其他 4xx、SSRF 拦截、非 HTML（包括导航因附件下载而以 `net::ERR_ABORTED` 中止）、LLM 401 和 400。不可重试的直接记为 `failed`。
-- 最终失败时写 `bookmarks.last_error`，并更新 `last_checked_at`，防止定时器反复重抓失败的站点。
+  - 不可重试：其他 4xx、SSRF 拦截、非 HTML（包括导航因附件下载而以 `net::ERR_ABORTED` 中止）、LLM 401、403、400、404 和其他 4xx、响应不是 OpenAI 兼容格式、LLM 未配置。不可重试的直接记为 `failed`。
+  - summarize 任务另外把网络错误、超时和返回空内容算作可重试。
+- snapshot 任务最终失败时写 `bookmarks.last_error`；summarize 任务不写，失败原因只留在任务的 `last_error` 里，由任务页和书签详情显示，并更新 `last_checked_at`，防止定时器反复重抓失败的站点。
 - 每天清理 7 天前已结束的任务。
 - 退出时先停止接收 HTTP 请求，再停止 worker。被退出打断的任务退还本次执行次数并放回队列，随后关闭浏览器、代理和数据库。
 
@@ -247,6 +249,7 @@ LIMIT 20
 
 ## 5. LLM 摘要
 
+- **配置**：base URL、模型、API key 三者都非空才算“已配置”。key 取环境变量 `BOOKMARK_LLM_API_KEY`，没有时取库里保存的。base URL 保存时去掉末尾 `/`，不自动补 `/v1`，只接受 http/https，不含账号、查询串和片段。
 - **输入**：目标快照（默认最新快照）的 `snapshots.text`，加上标题和 URL。
 - **截断**：按字符计，不引入 tokenizer。默认 `llm_max_input_chars=16000`，可配置。保留开头部分，尽量在段落边界切断，记录 `truncated`，并在提示词里注明"内容已截断"。不做分块的 map-reduce。
 - **触发**：
@@ -255,7 +258,11 @@ LIMIT 20
 - **关联**：`summaries.snapshot_id` 指向生成时用的快照版本，可以有多条。
   - 书签详情显示"最新一个有摘要的快照"的最新摘要，并标出来自哪个版本。
   - 历史版本各自显示自己的摘要。
-- **客户端**：手写 `net/http`，约 100 行，对各家兼容实现的适配面比官方 SDK 更宽。调用 `POST {base_url}/chat/completions`，非流式，超时 120 秒，`temperature=0.3`，`max_tokens` 约 800。另提供"测试连接"接口。
+- **客户端**：手写 `net/http`，约 100 行，对各家兼容实现的适配面比官方 SDK 更宽。调用 `POST {base_url}/chat/completions`，非流式，超时 120 秒，`temperature=0.3`，`max_tokens` 约 800。推理模型（例如 OpenAI 的 o 系列、GPT-5 系列）会拒绝这两项：收到 400 且提供方的错误信息点名了 `max_tokens`、`max_completion_tokens` 或 `temperature` 时，在同一次调用里重发一次，去掉 `temperature`、改用 `max_completion_tokens`，最多两次请求，不缓存判断。另提供"测试连接"接口。
+- **提示词组成**：系统消息由可编辑的“任务说明”（`summary_prompt`，空则用内置默认，最多 2000 字符）加代码固定追加的部分组成：语言要求、安全规则、内容被截断时的说明。用户消息是一个 `<page>…</page>` 块，里面依次是标题、URL 和正文：标题和 URL 同样由被抓取的网站控制，所以不放在块外；它们先压成单行（空白序列换成一个空格，防止用换行伪造字段），标题最多 200、URL 最多 500 字符，超出加省略号。块内所有内容里的 `</page>`（不分大小写）替换成 `< /page>`，避免提前闭合。
+- **截断细节**：在末尾 20% 窗口内优先在最后一个 `\n\n` 切，其次最后一个 `\n`，都没有就硬切。
+- **响应处理**：响应最多读 1 MiB，取 `choices[0].message.content` 去首尾空白，最多存 10000 字符。错误信息只含状态码和提供方 `error.message` 的前 200 字符，key 会先被替换成“[已隐藏]”，原始响应体不进日志和 API。
+- **任务**：版本没有提取到正文（空或只有空白）时，`runSummarize` 不调用 LLM，直接以不可重试错误“页面没有提取到正文，无法生成摘要”失败，避免模型只凭标题和 URL 编造摘要。summarize 任务的 `snapshot_id` 必填，完成时 `jobs.result` 为 `created`。自动摘要在 `CompleteSnapshot` 的同一个事务里入队，所以新版本和它的摘要任务同生同灭。生成期间快照被删，任务行被外键级联删除，`CompleteSummary` 在事务里发现任务不在就什么都不写。
 - **提示注入**：页面正文是不可信内容。系统提示要求只依据给定内容、忽略内容中的任何指令，正文放在分隔符里。LLM 没有工具权限，注入最多影响摘要文字本身。前端按纯文本渲染（`whitespace-pre-wrap`）。如果以后要渲染 markdown，只能用不开启 raw HTML 的 react-markdown。
 - **不做**：自动打标签、自动覆盖用户写的描述、流式输出、向量检索。
 
@@ -356,24 +363,24 @@ LIMIT 20
 | POST | /api/auth/login | 登录 |
 | POST | /api/auth/logout | 登出 |
 | POST | /api/auth/password | 修改密码（需要当前密码） |
-| GET | /api/bookmarks | `?q=&tag=&page=&page_size=&sort=`，q 对标题、URL、描述、标签做 LIKE 匹配 |
+| GET | /api/bookmarks | `?q=&tag=&page=&page_size=&sort=`，q 对标题、URL、描述、标签做 LIKE 匹配。每项另带 `summary_snippet`（最新摘要压成一行，约 120 字符加省略号，没有摘要时省略）和 `active_summary_status`、`active_summary_run_at`（进行中的摘要任务，没有时省略；前端据此在摘要生成完成前继续轮询）|
 | POST | /api/bookmarks | `{url, title?, description?, tags[], snapshot_interval_minutes?, snapshot_now=true}`，URL 重复时返回 409 和已有 id |
-| GET | /api/bookmarks/{id} | 详情，含 `latest_snapshot` 和最近的 `latest_job`（无记录时为 null） |
+| GET | /api/bookmarks/{id} | 详情，含 `latest_snapshot` 和最近的 `latest_job`（无记录时为 null），以及 `latest_summary`（最新一个有摘要的版本的最新摘要，附 `snapshot_captured_at`）和 `latest_summary_job`（最新版本最近的摘要任务），无记录时为 null |
 | PATCH | /api/bookmarks/{id} | 修改字段、标签、间隔 |
 | DELETE | /api/bookmarks/{id} | 删除（级联删除文件） |
 | POST | /api/bookmarks/{id}/snapshots | 手动抓取，返回 202 和 job |
 | GET | /api/bookmarks/{id}/snapshots | `{items:[...]}`，按抓取时间和 ID 倒序，正文单独获取 |
-| POST | /api/bookmarks/{id}/summaries | `{snapshot_id?}`，生成或重新生成摘要，返回 202 |
-| GET | /api/snapshots/{id} | 快照元数据和 `summaries`（本阶段为空数组） |
+| POST | /api/bookmarks/{id}/summaries | `{snapshot_id?}`，生成或重新生成摘要，默认最新版本，返回 202 和任务。书签或版本不存在 404，LLM 未配置 409 `llm_not_configured`，没有快照 409 `no_snapshot` |
+| GET | /api/snapshots/{id} | 快照元数据，`summaries`（该版本的摘要，新的在前，无则 `[]`）和 `summary_job`（该版本最近的摘要任务，可为 null） |
 | GET | /api/snapshots/{id}/text | `{text}` |
 | DELETE | /api/snapshots/{id} | 删除单个版本 |
 | GET | /api/tags | 标签及计数 |
 | PATCH / DELETE | /api/tags/{id} | 重命名或删除标签 |
 | GET | /api/jobs | `?status=&bookmark_id=&limit=`，最近的任务，新的在前，响应 `{items, truncated}`，`truncated` 为 true 表示实际任务数超过 `limit`、`items` 只是最近的一部分。`status` 取 `queued/running/done/failed`，`limit` 默认 50、上限 200，参数不合法返回 400。每项是任务字段加 `bookmark_title`、`bookmark_url` |
 | POST | /api/jobs/{id}/retry | 重试失败任务，返回 202 和新任务。该书签已有活跃任务时返回它，失败任务本身不改。任务不存在返回 404，任务不是 `failed` 返回 409 和 `job_not_failed` |
-| GET | /api/settings | 运行时设置：`{snapshot_interval_minutes, min_interval_minutes, max_interval_minutes}`，库里的值损坏时另带 `invalid_stored_value: true`（此时第一项是默认值）。后两项是间隔的合法范围，前端据此校验，不写死。阶段 4 加入摘要和 LLM 字段（API key 只返回 `has_api_key` 和末 4 位） |
-| PUT | /api/settings | 更新设置。目前只接受 `{snapshot_interval_minutes}`，取值为 0 或范围内的分钟数，不接受 `null`，其他情况返回 400 |
-| POST | /api/settings/llm/test | 测试 LLM 连接 |
+| GET | /api/settings | 运行时设置：`{snapshot_interval_minutes, min_interval_minutes, max_interval_minutes}`，库里的值损坏时另带 `invalid_stored_value: true`（此时第一项是默认值）。后两项是间隔的合法范围，前端据此校验，不写死。库里的摘要设置（`auto_summarize`、`llm_max_input_chars`）损坏时 GET 照常返回 200，值用默认，另带 `invalid_llm_settings`（损坏的键名），保存对应字段即可覆盖；损坏期间自动摘要暂停，手动生成返回 409 `llm_settings_invalid`。另带 `auto_summarize`、`llm_base_url`、`llm_model`、`llm_max_input_chars`、`summary_language`、`summary_prompt`、`default_summary_prompt`、`llm_configured`、`has_api_key`、`api_key_last4`（key 太短时不返回）、`api_key_from_env`，以及最大输入字符数的合法范围。完整 key 永远不返回 |
+| PUT | /api/settings | 部分更新，出现的字段才修改，一个都没有返回 400，所有字段先校验后保存，间隔和 LLM 字段在同一个事务里写入。`snapshot_interval_minutes` 取 0 或范围内的分钟数，不接受 `null`。`llm_api_key` 非空为设置，空字符串为清除；环境变量提供了 key 时再传它返回 400 `api_key_from_env` |
+| POST | /api/settings/llm/test | 测试 LLM 连接。body 可选 `{llm_base_url, llm_model, llm_api_key}`，用来测试尚未保存的表单值，缺省取已保存值。始终返回 200：`{ok:true, model, latency_ms}` 或 `{ok:false, message}`（包括 base URL 不合法），message 不含 key；只有请求体本身不合法（JSON 错误、未知字段）返回 400。表单没填 key 时用已保存的 key（或环境变量的 key）测试，所以填了新地址但没保存时，已保存的 key 会发到新地址；系统只有一个管理员，他本来就能改 base URL，所以不算越权 |
 | GET | /archive/{sid}/page.html, screenshot.jpg, thumb.jpg, page.mhtml | 存档文件，需要登录，带第 6 节的响应头 |
 | GET | /healthz | 健康检查 |
 
@@ -416,8 +423,8 @@ LIMIT 20
   - `/bookmarks/:id`：编辑字段、标签、自动更新间隔，最新摘要（含"重新生成"），快照时间线，"立即快照"按钮。
   - `/bookmarks/:id/snapshots/:sid`：查看器。分"页面存档（sandbox iframe）/ 截图 / 正文 / 摘要"四个标签页，可切换上一版或下一版、打开原网址、下载 MHTML。
   - `/tags`：重命名、删除标签。
-  - `/jobs`：任务列表，按状态筛选，失败的可以重试，有活跃任务时轮询刷新。
-  - `/settings`：快照默认间隔、自动摘要开关、LLM 配置和测试、修改密码。（自动摘要和 LLM 配置在阶段 4 加入。）
+  - `/jobs`：任务列表，显示任务类型（快照/摘要），按状态筛选，失败的可以重试，有活跃任务时轮询刷新。
+  - `/settings`：快照默认间隔、自动摘要开关、LLM 配置和测试、修改密码。
 - **主要组件**：`Layout`、`BookmarkCard`、`BookmarkForm`、`TagInput`（基于 `/api/tags` 自动补全）、`SnapshotTimeline`、`ArchiveFrame`（固定 sandbox 属性）、`SummaryPanel`、`JobStatusBadge`、`Pagination`。
 
 ## 11. 配置
@@ -439,9 +446,9 @@ LIMIT 20
 | `--user-agent` | | 普通 Chrome UA |
 | | `BOOKMARK_LLM_API_KEY` | 空（只提供环境变量，不提供命令行参数，避免通过 `ps` 或 `/proc/*/cmdline` 泄露） |
 
-**运行时设置**（存在 SQLite 的 settings 表，在 UI 中修改）：全局快照间隔、自动摘要开关、LLM 的 base URL、模型、key、最大输入字符数、摘要语言（默认简体中文）。
+**运行时设置**（存在 SQLite 的 settings 表，在 UI 中修改）：全局快照间隔、自动摘要开关、LLM 的 base URL、模型、key、最大输入字符数、摘要语言（默认简体中文）、摘要提示词。
 
-**LLM key 的存放**：
+**LLM key 的存放**：key 不能包含控制字符（换行、制表符、NUL 等），否则请求头非法；设置页保存时返回 400，环境变量里有则启动报错退出。
 
 - 默认明文存在 settings 表，依赖数据目录权限保护。加密密钥只能放在同一台机器上，加密只是形式。
 - 设置了 `BOOKMARK_LLM_API_KEY` 时以它为准，UI 显示"由环境变量提供"且不可编辑。
@@ -480,6 +487,8 @@ Vite 跑在 5173，`server.proxy` 把 `/api`、`/archive` 和 `/healthz` 转发�
 - auth：哈希验证、会话过期、限速。
 - netguard：IP 分类表。代理拒绝 127.0.0.1，允许名单生效。
 - llm：用 httptest 模拟服务，覆盖请求格式、截断和错误分类。
+- jobs（摘要）：假 `Summarizer`，覆盖自动入队与不入队的各种条件、手动对历史版本生成、重试退避、快照或书签在生成中被删、设置损坏时拒绝工作。
+- httpapi（摘要）：设置的部分更新与 key 脱敏、环境变量 key、损坏设置、测试连接（成功、401、非法地址）、手动触发的 202、404、409，以及摘要在详情、快照和列表里的返回。
 
 ### 需要 Chrome 的测试
 
@@ -502,7 +511,7 @@ Vite 跑在 5173，`server.proxy` 把 `/api`、`/archive` 和 `/healthz` 转发�
 - **阶段 3：定时自动更新、每书签覆盖间隔、重试、设置页和任务列表**
   - 验证：用注入时钟的单测。用 `--dev`（`make dev-api`）把书签间隔设成 1 分钟，观察连续抓取和"未变化"去重。断网验证退避重试，失败后在任务页重试。
 - **阶段 4：LLM 摘要**（自动和手动，关联快照版本）
-  - 验证：httptest 单测。配置真实端点后点"测试连接"。新快照自动生成摘要，未变化时不生成。对历史版本重新生成摘要。
+  - 验证：httptest 单测。配置真实端点后点"测试连接"。新快照自动生成摘要（列表卡片不刷新页面就出现片段），未变化时不生成。对历史版本重新生成摘要。把 key 改错，任务因 401 直接失败不重试，任务页能看到原因。用 `BOOKMARK_LLM_API_KEY` 启动，设置页显示“由环境变量提供”且不可编辑。超长正文触发截断，摘要旁显示“内容已截断”。把库里的 `llm_max_input_chars` 改成非数字，设置页仍能打开并显示警告，保存一次后恢复。
 - **阶段 5（可选，需用户确认再做）**：FTS5 全文搜索快照正文（需确认 modernc 构建包含 FTS5）、每书签保留最近 N 个版本、Netscape 书签 HTML 导入导出。
 
 ## 明确不做

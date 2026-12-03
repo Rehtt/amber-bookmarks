@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目状态
 
-网络书签项目。已完成阶段 0（骨架）、阶段 1（认证、书签和标签 CRUD、LIKE 搜索、列表和详情页）、阶段 2（手动快照、持久化队列、SSRF 代理和存档查看器）以及阶段 3（定时自动更新、设置页和任务页）。后续阶段见 `ARCHITECTURE.md` 第 13 节。
+网络书签项目。已完成阶段 0（骨架）、阶段 1（认证、书签和标签 CRUD、LIKE 搜索、列表和详情页）、阶段 2（手动快照、持久化队列、SSRF 代理和存档查看器）、阶段 3（定时自动更新、设置页和任务页）以及阶段 4（LLM 摘要）。后续阶段见 `ARCHITECTURE.md` 第 13 节。
 
 技术栈：后端 Go，前端 React + Vite + Tailwind CSS，前端依赖和构建脚本由 pnpm 管理。
 
@@ -25,6 +25,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 前端单项：`cd web && pnpm typecheck`、`pnpm lint`、`pnpm test`
 - 运行二进制：`bin/bookmark [serve] [--listen ADDR] [--data-dir DIR] [--trust-proxy] [--cookie-secure auto|true|false]`，`bin/bookmark version` 输出版本。
 - 快照浏览器按需启动。使用 `--chrome-path PATH` 指定，或在 PATH 中安装独立 Headless Shell 或系统 Chromium。默认 2 个并发任务，可用 `--snapshot-concurrency N` 调整。仅抓取指定内网站点时可用 `--allowed-hosts HOST,CIDR`。
+- LLM 摘要在设置页配置。API key 也可以用环境变量 `BOOKMARK_LLM_API_KEY` 提供（没有命令行参数），设置后设置页只读。
 - 首次启动时服务在日志里打印一次性 setup token，用它在 `/setup` 页设置用户名和密码。
 - 重置密码：`bin/bookmark passwd --data-dir DIR`。终端里会无回显地读两次密码，管道输入则每行读一个值（库里还没有账号时，第一行是用户名）。重置后所有会话失效。
 - 开发时在浏览器打开 `http://localhost:5173`，不要直接打开 8080，否则看到的是上次构建嵌入的前端。

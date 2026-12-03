@@ -68,6 +68,41 @@ export interface SnapshotJob {
   last_error: string | null
   run_at: number
 }
+export type JobStatus = SnapshotJob['status']
+
+export interface Job {
+  id: number
+  kind: string
+  bookmark_id: number
+  bookmark_title: string
+  bookmark_url: string
+  trigger: 'create' | 'manual' | 'auto'
+  status: JobStatus
+  result: 'created' | 'unchanged' | null
+  attempts: number
+  max_attempts: number
+  run_at: number
+  started_at: number | null
+  finished_at: number | null
+  last_error: string | null
+  created_at: number
+}
+
+export interface JobList {
+  items: Job[]
+  /** 实际任务数超过请求的 limit，items 只是最近的一部分 */
+  truncated: boolean
+}
+
+export interface Settings {
+  /** 全局默认快照间隔（分钟），0 表示关闭自动更新 */
+  snapshot_interval_minutes: number
+  min_interval_minutes: number
+  max_interval_minutes: number
+  /** 库里保存的间隔已损坏，上面的值是默认值；保存一次即可覆盖，在此之前自动更新暂停 */
+  invalid_stored_value?: boolean
+}
+
 export interface BookmarkDetail extends Bookmark {
   latest_snapshot: Snapshot | null
   latest_job: SnapshotJob | null

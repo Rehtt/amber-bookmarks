@@ -1,6 +1,8 @@
 import { useState } from 'react'
+import { useSettings } from '../api/hooks'
 import type { BookmarkInput, BookmarkPatch } from '../api/types'
 import { bookmarkPatch, sameField } from '../lib/bookmarkPatch'
+import { intervalFormError } from '../lib/format'
 import { btnPrimary, input, label } from '../lib/ui'
 import ErrorNotice from './ErrorNotice'
 import IntervalSelect from './IntervalSelect'
@@ -19,22 +21,20 @@ type Props = {
   | { onEdit: (patch: BookmarkPatch) => void; onSubmit?: never }
 )
 
-const MIN_INTERVAL = 60
-const MAX_INTERVAL = 525600
+// 设置还没加载出来时的兜底范围。服务端始终会再校验一次，开发模式下它的下限是 1 分钟。
+const FALLBACK_MIN_INTERVAL = 60
+const FALLBACK_MAX_INTERVAL = 525600
 
-function validate(v: BookmarkInput): string | null {
+function validate(v: BookmarkInput, initial: BookmarkInput, isNew: boolean, min: number, max: number): string | null {
   if (!v.url.trim()) return '请输入 URL'
-  const m = v.snapshot_interval_minutes
-  if (m !== null && m !== 0) {
-    if (!Number.isInteger(m) || m < MIN_INTERVAL || m > MAX_INTERVAL) {
-      return `自动更新间隔需要是 ${MIN_INTERVAL} 到 ${MAX_INTERVAL} 之间的整数分钟`
-    }
-  }
-  return null
+  return intervalFormError(v.snapshot_interval_minutes, initial.snapshot_interval_minutes, min, max, isNew)
 }
 
 /** 新建和编辑共用。组件内部持有表单状态，调用方想重置时改 key。 */
 export default function BookmarkForm({ initial, submitLabel, pending, error, onSubmit, onEdit, children }: Props) {
+  const settings = useSettings().data
+  const minInterval = settings?.min_interval_minutes ?? FALLBACK_MIN_INTERVAL
+  const maxInterval = settings?.max_interval_minutes ?? FALLBACK_MAX_INTERVAL
   const [edits, setEdits] = useState<Partial<BookmarkInput>>({})
   const values = { ...initial, ...edits }
   const [localError, setLocalError] = useState<string | null>(null)
@@ -49,7 +49,7 @@ export default function BookmarkForm({ initial, submitLabel, pending, error, onS
 
   const submit = (e: React.SubmitEvent<HTMLFormElement>) => {
     e.preventDefault()
-    const problem = validate(values)
+    const problem = validate(values, initial, onSubmit !== undefined, minInterval, maxInterval)
     setLocalError(problem)
     if (problem) return
     if (onSubmit) {
@@ -60,7 +60,9 @@ export default function BookmarkForm({ initial, submitLabel, pending, error, onS
   }
 
   return (
-    <form onSubmit={submit} className="space-y-4">
+    // noValidate：由 validate 统一给出提示。原生校验会在 validate 之前拦住提交，
+    // 已存的低于下限的间隔会让数字框的 min 校验失败，连其他字段也保存不了。URL 的格式错误由服务端返回 invalid_url。
+    <form onSubmit={submit} noValidate className="space-y-4">
       <div>
         <label htmlFor="bm-url" className={label}>
           URL
@@ -114,6 +116,8 @@ export default function BookmarkForm({ initial, submitLabel, pending, error, onS
         </label>
         <IntervalSelect
           id="bm-interval"
+          min={minInterval}
+          max={maxInterval}
           value={values.snapshot_interval_minutes}
           onChange={(v) => set('snapshot_interval_minutes', v)}
         />

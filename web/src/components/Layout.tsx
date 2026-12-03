@@ -36,6 +36,9 @@ export default function Layout() {
             <NavLink to="/tags" className={navClass}>
               标签
             </NavLink>
+            <NavLink to="/jobs" className={navClass}>
+              任务
+            </NavLink>
             <NavLink to="/settings" className={navClass}>
               设置
             </NavLink>

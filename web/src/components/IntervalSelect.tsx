@@ -14,9 +14,13 @@ interface Props {
   value: number | null
   onChange: (value: number | null) => void
   id?: string
+  /** 书签可以继承全局；全局设置本身没有上一级，不提供“继承全局”。 */
+  allowInherit?: boolean
+  min?: number
+  max?: number
 }
 
-export default function IntervalSelect({ value, onChange, id }: Props) {
+export default function IntervalSelect({ value, onChange, id, allowInherit = true, min = 60, max = 525600 }: Props) {
   // 选了“自定义”之后，即使输入的数字恰好等于某个预设，也保持自定义状态。
   const [custom, setCustom] = useState(!isPreset(value))
   const selected = custom ? 'custom' : value === null ? 'inherit' : String(value)
@@ -34,7 +38,7 @@ export default function IntervalSelect({ value, onChange, id }: Props) {
   return (
     <div className="flex items-center gap-2">
       <select id={id} className={input} value={selected} onChange={(e) => onSelect(e.target.value)}>
-        <option value="inherit">继承全局</option>
+        {allowInherit && <option value="inherit">继承全局</option>}
         <option value="0">关闭</option>
         {PRESETS.map((p) => (
           <option key={p.value} value={p.value}>
@@ -48,8 +52,8 @@ export default function IntervalSelect({ value, onChange, id }: Props) {
           <input
             type="number"
             className={`${input} w-32`}
-            min={60}
-            max={525600}
+            min={min}
+            max={max}
             step={1}
             aria-label="自定义间隔（分钟）"
             value={value === null || Number.isNaN(value) ? '' : value}

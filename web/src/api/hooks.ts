@@ -9,7 +9,10 @@ import type {
   SnapshotJob,
   Snapshot,
   BookmarkList,
+  JobList,
+  JobStatus,
   RenameTagResult,
+  Settings,
   SortKey,
   Tag,
 } from './types'
@@ -20,6 +23,9 @@ export const qk = {
   bookmarkList: (p: ListParams) => ['bookmarks', 'list', p] as const,
   bookmark: (id: number) => ['bookmarks', 'detail', id] as const,
   tags: ['tags'] as const,
+  settings: ['settings'] as const,
+  jobs: ['jobs'] as const,
+  jobList: (status: JobStatus | '') => ['jobs', 'list', status] as const,
 }
 
 export function createQueryClient(): QueryClient {
@@ -72,7 +78,7 @@ const MAX_JOB_POLL_MS = 60_000
 
 // 有活跃任务时的轮询间隔。running 的任务和已到期的 queued 任务每 2 秒查一次；
 // 退避中的 queued 任务（run_at 在未来）等到接近执行时间再查，最长间隔 60 秒。没有活跃任务时返回 false。
-function jobPollInterval(jobs: { status: string; run_at: number }[]): number | false {
+export function jobPollInterval(jobs: { status: string; run_at: number }[]): number | false {
   let next = Infinity
   for (const j of jobs) {
     if (j.status === 'running') return JOB_POLL_MS
@@ -193,4 +199,42 @@ export function useDeleteSnapshot() {
 // 判断一个查询键是否属于某个快照：['bookmarks','snapshot',id] 及其子查询（如正文）。
 export function isSnapshotQuery(key: readonly unknown[], id: number): boolean {
   return key[0] === 'bookmarks' && key[1] === 'snapshot' && key[2] === id
+}
+
+export function useSettings() {
+  return useQuery({ queryKey: qk.settings, queryFn: () => api<Settings>('GET', '/api/settings') })
+}
+
+export function useUpdateSettings() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (snapshotIntervalMinutes: number) =>
+      api<Settings>('PUT', '/api/settings', { snapshot_interval_minutes: snapshotIntervalMinutes }),
+    onSuccess: (data) => qc.setQueryData(qk.settings, data),
+  })
+}
+
+/** 任务页一次最多取的任务数，与服务端 /api/jobs 的上限一致。 */
+export const JOB_LIST_LIMIT = 200
+
+export function useJobs(status: JobStatus | '') {
+  return useQuery({
+    queryKey: qk.jobList(status),
+    queryFn: () => {
+      const sp = new URLSearchParams({ limit: String(JOB_LIST_LIMIT) })
+      if (status) sp.set('status', status)
+      return api<JobList>('GET', `/api/jobs?${sp}`)
+    },
+    refetchInterval: (q) =>
+      jobPollInterval((q.state.data?.items ?? []).filter((j) => j.status === 'queued' || j.status === 'running')),
+  })
+}
+
+export function useRetryJob() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (id: number) => api<SnapshotJob>('POST', `/api/jobs/${id}/retry`),
+    onSuccess: () =>
+      Promise.all([qc.invalidateQueries({ queryKey: qk.jobs }), qc.invalidateQueries({ queryKey: qk.bookmarks })]),
+  })
 }

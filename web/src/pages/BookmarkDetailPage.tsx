@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { ApiError } from '../api/client'
-import { useBookmark, useDeleteBookmark, useUpdateBookmark } from '../api/hooks'
+import { useBookmark, useDeleteBookmark, useSettings, useUpdateBookmark } from '../api/hooks'
 import type { Bookmark, BookmarkDetail, BookmarkInput, BookmarkPatch } from '../api/types'
 import SnapshotTimeline from '../components/SnapshotTimeline'
 import BookmarkForm from '../components/BookmarkForm'
 import ErrorNotice from '../components/ErrorNotice'
-import { formatTime, intervalLabel } from '../lib/format'
+import { effectiveIntervalMinutes, formatTime, intervalLabel } from '../lib/format'
 import { btnDanger, btnSecondary, card } from '../lib/ui'
 
 const SAVED_NOTICE_MS = 3000
@@ -76,6 +76,9 @@ function Detail({ bookmark: b, pending, error, saved, onSave }: DetailProps) {
   const navigate = useNavigate()
   const del = useDeleteBookmark()
   const [confirming, setConfirming] = useState(false)
+  // 间隔低于当前下限时调度按下限执行（例如开发模式下存的 1 分钟），把实际值告诉用户。
+  const minInterval = useSettings().data?.min_interval_minutes
+  const effective = minInterval === undefined ? null : effectiveIntervalMinutes(b.snapshot_interval_minutes, minInterval)
 
   return (
     <div className="mx-auto max-w-2xl space-y-6">
@@ -114,7 +117,10 @@ function Detail({ bookmark: b, pending, error, saved, onSave }: DetailProps) {
         <SnapshotTimeline bookmark={b} />
         <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm text-slate-600">
           <dt className="text-slate-400">自动更新</dt>
-          <dd>{intervalLabel(b.snapshot_interval_minutes)}</dd>
+          <dd>
+            {intervalLabel(b.snapshot_interval_minutes)}
+            {effective !== null && <span className="text-slate-400">（低于当前下限，实际按 {intervalLabel(effective)}执行）</span>}
+          </dd>
           <dt className="text-slate-400">创建时间</dt>
           <dd>{formatTime(b.created_at)}</dd>
           <dt className="text-slate-400">修改时间</dt>

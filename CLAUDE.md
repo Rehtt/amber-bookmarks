@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目状态
 
-网络书签项目。已完成阶段 0（骨架）和阶段 1（认证、书签和标签 CRUD、LIKE 搜索、列表和详情页）。后续阶段见 `ARCHITECTURE.md` 第 13 节。
+网络书签项目。已完成阶段 0（骨架）、阶段 1（认证、书签和标签 CRUD、LIKE 搜索、列表和详情页）以及阶段 2（手动快照、持久化队列、SSRF 代理和存档查看器）。后续阶段见 `ARCHITECTURE.md` 第 13 节。
 
 技术栈：后端 Go，前端 React + Vite + Tailwind CSS，前端依赖和构建脚本由 pnpm 管理。
 
@@ -15,6 +15,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | `make web-install` | 安装前端依赖（`pnpm install --frozen-lockfile`） |
 | `make build` | 先构建前端，再编译出唯一产物 `bin/bookmark`（`CGO_ENABLED=0`） |
 | `make test` | `go test ./...`，再跑前端 `typecheck` 和 `test`。`web/dist` 缺失时自动写占位页 |
+| `make test-chrome` | 构建服务，运行真实浏览器抓取和查看器测试；通过 PATH 或 `BOOKMARK_TEST_CHROME_PATH` 提供浏览器 |
 | `make lint` | `gofmt -l`、`go vet ./...`、`pnpm lint` |
 | `make dev-api` | 运行后端，监听 `127.0.0.1:8080`，数据目录 `./data-dev` |
 | `make dev-web` | 运行 Vite 开发服务器（5173），把 `/api`、`/archive`、`/healthz` 转发到 8080 |
@@ -23,6 +24,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 单个 Go 测试：`go test ./internal/httpapi -run TestSPA`
 - 前端单项：`cd web && pnpm typecheck`、`pnpm lint`、`pnpm test`
 - 运行二进制：`bin/bookmark [serve] [--listen ADDR] [--data-dir DIR] [--trust-proxy] [--cookie-secure auto|true|false]`，`bin/bookmark version` 输出版本。
+- 快照浏览器按需启动。使用 `--chrome-path PATH` 指定，或在 PATH 中安装独立 Headless Shell 或系统 Chromium。默认 2 个并发任务，可用 `--snapshot-concurrency N` 调整。仅抓取指定内网站点时可用 `--allowed-hosts HOST,CIDR`。
 - 首次启动时服务在日志里打印一次性 setup token，用它在 `/setup` 页设置用户名和密码。
 - 重置密码：`bin/bookmark passwd --data-dir DIR`。终端里会无回显地读两次密码，管道输入则每行读一个值（库里还没有账号时，第一行是用户名）。重置后所有会话失效。
 - 开发时在浏览器打开 `http://localhost:5173`，不要直接打开 8080，否则看到的是上次构建嵌入的前端。

@@ -50,9 +50,9 @@ embed 的约定：
 
 ## 2. 数据模型与迁移
 
-SQLite 使用 `modernc.org/sqlite`。DSN 里每个 pragma 单独写成一个 `_pragma=` 参数：`file:{data-dir}/bookmark.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_txlock=immediate`。全程使用一个 `*sql.DB`。时间一律存 INTEGER（Unix 秒，UTC）。
+SQLite 使用 `modernc.org/sqlite`。DSN 里每个 pragma 单独写成一个 `_pragma=` 参数：`file:{data-dir}/bookmark.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_txlock=immediate`。`serve` 创建数据目录后以非阻塞方式独占 `serve.lock`，随后才打开数据库、清理孤儿目录和恢复任务。锁文件保留在原位置，操作系统在进程退出时释放锁，同目录的第二个服务立即报告路径。`passwd` 可在服务运行期间打开数据库。全程使用一个 `*sql.DB`。时间一律存 INTEGER（Unix 秒，UTC）。
 
-`bookmarks` 和 `snapshots` 的主键用 `AUTOINCREMENT`。SQLite 在没有它时会复用最大的 rowid：删除最新快照后再抓一次，新快照会拿到同一个 id，浏览器会按 `Cache-Control` 继续显示已删除版本的缓存，`data/snapshots/{bookmark_id}/` 下残留的目录也会和新书签混在一起。
+`bookmarks` 和 `snapshots` 的主键用 `AUTOINCREMENT`。SQLite 在没有它时会复用最大的 rowid：删除最新快照后再抓一次，新快照会拿到同一个 id，旧的版本链接会指向另一份存档，`data/snapshots/{bookmark_id}/` 下残留的目录也会和新书签混在一起。
 
 ```sql
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
@@ -117,7 +117,8 @@ CREATE TABLE jobs (
   result TEXT,                           -- created / unchanged / ...
   attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 4,  -- attempts 计执行次数：1 次执行 + 3 次重试
   run_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER,
-  last_error TEXT, created_at INTEGER NOT NULL);
+  last_error TEXT, created_at INTEGER NOT NULL,
+  capture_url TEXT);                     -- 快照任务领取时的原始书签 URL，旧任务可为空
 CREATE INDEX idx_jobs_claim ON jobs(status, kind, run_at);
 CREATE UNIQUE INDEX uq_jobs_active ON jobs(kind, bookmark_id, IFNULL(snapshot_id, 0)) WHERE status IN ('queued','running');
 ```
@@ -151,7 +152,7 @@ CREATE UNIQUE INDEX uq_jobs_active ON jobs(kind, bookmark_id, IFNULL(snapshot_id
 
 方案 A 的转换步骤：
 
-1. 用 `mime/multipart` 解析各个 part，按 `Content-Location` 和 `Content-ID` 建立映射。
+1. 用 `mime/multipart` 解析各个 part，按 `Content-Location` 和 `Content-ID` 建立映射。按 multipart/related 的 `start` 标识主文档，缺省时使用第一部分。先确定主文档再解码，主文档超限或解码失败会终止抓取，损坏的子资源可单独丢弃。
 2. 用 `golang.org/x/net/html` 解析主 HTML。按各自 part 的 URL 解析相对地址，把 `src`、`srcset`、`<link rel=stylesheet>`、`style` 属性和 `<style>` 里的 `url()` 替换成 data URI。外链 CSS 改成内联 `<style>`。
 3. 单个资源上限 10MB，总量上限 50MB。原始 MHTML 另存一份，作为"下载原件"。
 
@@ -160,18 +161,18 @@ CREATE UNIQUE INDEX uq_jobs_active ON jobs(kind, bookmark_id, IFNULL(snapshot_id
 每个任务使用一个独立的浏览器上下文：
 
 1. 用 netguard 校验 URL：只允许 http 和 https。file://、chrome://、data:、javascript: 等在 API 层就拒绝。
-2. 用 `chromedp.NewContext(allocCtx, chromedp.WithNewBrowserContext())` 创建隔离的类无痕上下文，抓取之间不共享 cookie。视口 1280×800，使用普通 Chrome UA（可配置，避免 `HeadlessChrome` 被拦）和 Accept-Language，并用 `Browser.setDownloadBehavior` 禁止下载。
-3. `chromedp.RunResponse(Navigate)` 拿到主文档的状态码和 MIME，导航超时 30 秒。处理规则：
+2. 用 `chromedp.NewContext(rootCtx, chromedp.WithNewBrowserContext())` 创建隔离的类无痕上下文，抓取之间不共享 cookie。视口 1280×800，使用普通 Chrome UA（可配置，避免 `HeadlessChrome` 被拦）和 Accept-Language，并用 `Browser.setDownloadBehavior` 禁止下载。
+3. 导航前订阅 CDP 网络事件，按主框架和请求 ID 跟踪重定向后的响应。导航超时 30 秒。下载中止时也根据已收到的响应判断状态码和 MIME。
    - 非 `text/html` 判定为不可重试失败，提示"暂不支持该内容类型"。
-   - 4xx 不可重试。
+   - 408、429 可重试，其余 4xx 直接记录失败。
    - 5xx 或网络错误可重试。
    - 错误页不保存为快照，避免覆盖正常的历史版本。
 4. 等 `readyState=complete`，再等网络空闲（lifecycle `networkIdle`，最多 10 秒）。然后分步滚动到底部触发懒加载（最多 20 步或 10 秒），滚回顶部后等 500ms。
-5. 用 Evaluate 取 `title`、`meta description`、`outerHTML`（给正文提取用）、`innerText`（兜底）和 `scrollHeight`。
+5. 在主框架隔离的脚本环境中检查 `outerHTML` 的 UTF-8 大小，上限为 32 MiB。备用正文按 Unicode 码点截取前 200,000 个字符，再用 Evaluate 返回 `title`、`meta description`、`outerHTML`（给正文提取用）、`innerText`（兜底）和 `scrollHeight`。
 6. 截两张图：
    - 整页截图：`Page.captureScreenshot`，clip 高度取 `min(scrollHeight, 10000)`，加 `captureBeyondViewport`，JPEG q80。
    - 缩略图：clip 取视口，`scale=0.3`，由 Chrome 直接缩放，Go 侧不需要图像处理库。
-7. 调用 `Page.captureSnapshot` 得到 MHTML，然后关闭上下文。整个任务总超时 90 秒。
+7. 调用 `Page.captureSnapshot` 得到 MHTML，然后关闭上下文。共享调试管道按 32 KiB 分块读取 NUL 分隔的 CDP 消息。普通消息的 JSON 字节上限为 224 MiB，MHTML 的 data 字符串流式解转义，按解码后字节计 160 MiB。超过上限时排空本条消息，对应请求收到不可重试错误，其他会话继续读取。整个任务总超时 90 秒。
 
 ### 正文提取
 
@@ -186,34 +187,34 @@ CREATE UNIQUE INDEX uq_jobs_active ON jobs(kind, bookmark_id, IFNULL(snapshot_id
 
 ### 落盘
 
-1. 先写到 `data/snapshots/{bookmark_id}/{ulid}.tmp/`，rename 成正式目录后再插入数据库行。插入失败就删除目录。
+1. 先写到 `data/snapshots/{bookmark_id}/{毫秒时间戳和随机数}.tmp/`，rename 成正式目录后开启 SQLite 写事务。在事务内校验运行中的任务和原始 URL，查询最新版本的哈希，按需插入版本，补全仍为空的标题和描述并更新检查时间。仅新版本更新快照时间。任务的 `done/created` 或 `done/unchanged` 与这些改动一起提交。回滚、去重或 URL 已改变时删除此次写入的目录。
 2. 目录里有 `page.html`、`page.mhtml`、`screenshot.jpg`、`thumb.jpg`。路径从不由用户输入拼接。
 3. 删除快照或书签时同步删除对应文件。
 4. 快照成功时，如果书签标题或描述为空，用页面的 title 或 meta description 补全。
-5. 删除书签时先取消它正在运行的任务，再删数据库行，最后删 `data/snapshots/{bookmark_id}/` 目录。抓取任务落盘前重新确认书签仍存在，避免重建已删除书签的目录。
+5. 删除书签期间暂停领取新任务，取消该书签已领取的任务并等待收尾，再删数据库行，最后删 `data/snapshots/{bookmark_id}/` 目录。抓取任务落盘前重新确认书签仍存在，避免重建已删除书签的目录。
 6. 启动时扫描 `data/snapshots/`，清理残留的 `.tmp` 目录和数据库里没有记录的目录。
 7. 抓取成功（包括内容未变化）时清空 `bookmarks.last_error`。重试期间不写 `last_error`，只在最终失败时写入。
 
 ### 浏览器复用与并发
 
-- 一个 `ExecAllocator`（一个 Chromium 进程）按需懒启动，空闲 10 分钟后关闭，下次再启动。
+- chromedp 通过带大小限制的调试管道连接一个按需启动的 Chromium 进程，空闲 10 分钟后关闭，下次再启动。
 - 检测到浏览器崩溃（allocator ctx 结束）时标记失效，下次任务重建。
-- 并发用信号量控制，默认 2。user-data-dir 使用临时目录，关闭时删除。
-- 默认不加 `--no-sandbox`。以 root 运行时给出警告，并要求显式配置。
+- 快照 worker 数控制并发，默认 2。user-data-dir 使用临时目录，关闭时删除。
+- 浏览器保留沙箱。Linux 上请用普通用户运行；以 root 抓取时，任务会提示原因。
 
 ## 4. 任务调度
 
 ### 队列
 
-- 领取任务用一条语句：`UPDATE jobs SET status='running', started_at=?, attempts=attempts+1 WHERE id=(SELECT id FROM jobs WHERE status='queued' AND kind=? AND run_at<=? ORDER BY run_at LIMIT 1) RETURNING ...`。
-- worker 按类型分池：snapshot 2 个，summarize 1 个。入队时发 channel 信号唤醒，再加每 5 秒一次的轮询兜底。
+- 领取任务时将当时的书签 URL 写入 `jobs.capture_url`，与标记 running、递增 attempts 在同一条语句中完成。写入成功、失败、退避或中断结果时，在事务内比较当前书签 URL 与原始 URL。地址变化就将同一任务放回队列，清空旧错误、开始时间和尝试次数，并将 run_at 设为现在。重启恢复先做同样的判断。领取 SQL 示意：`UPDATE jobs SET status='running', started_at=?, attempts=attempts+1, capture_url=(SELECT url FROM bookmarks WHERE id=jobs.bookmark_id) WHERE id=(SELECT id FROM jobs WHERE status='queued' AND kind=? AND run_at<=? ORDER BY run_at LIMIT 1) RETURNING ...`。
+- 当前启动 snapshot worker 池；摘要在阶段 4 接入。入队时发 channel 信号唤醒，再加每 5 秒一次的轮询兜底。
 - 重启恢复：启动时先把 `status='running' AND attempts>=max_attempts` 的任务标为 `failed`，再把其余 `running` 任务改回 `queued`。这样某个页面每次都把进程拖垮（例如 OOM）时，不会被无限次恢复执行。
 - 重试：退避间隔 1 分钟、5 分钟、30 分钟，`max_attempts=4`（1 次执行加 3 次重试）。`attempts` 在领取时加 1。错误分为：
   - 可重试：超时、5xx、408、429、浏览器崩溃、LLM 429。
   - 不可重试：其他 4xx、SSRF 拦截、非 HTML（包括导航因附件下载而以 `net::ERR_ABORTED` 中止）、LLM 401 和 400。不可重试的直接记为 `failed`。
 - 最终失败时写 `bookmarks.last_error`，并更新 `last_checked_at`，防止定时器反复重抓失败的站点。
 - 每天清理 7 天前已结束的任务。
-- 优雅退出：停止领取新任务，取消正在运行的任务并把它们的 `attempts` 减 1、状态改回 `queued`（因为这次执行不是失败），关闭浏览器，然后 `http.Server.Shutdown`。
+- 退出时先停止接收 HTTP 请求，再停止 worker。被退出打断的任务退还本次执行次数并放回队列，随后关闭浏览器、代理和数据库。
 
 ### 定时策略
 
@@ -260,7 +261,7 @@ LIMIT 20
    X-Content-Type-Options: nosniff
    Referrer-Policy: no-referrer
    Cross-Origin-Resource-Policy: same-origin
-   Cache-Control: private, max-age=86400
+   Cache-Control: no-store
    ```
    - CSP 里的 `sandbox` 指令只带 `allow-popups` 和 `allow-popups-to-escape-sandbox`，不带 `allow-scripts` 和 `allow-same-origin`，让文档变成不透明源。CSP sandbox 与 iframe 的 sandbox 属性会叠加生效，只要有一方不放行弹窗，`target=_blank` 的链接就打不开，所以两处都要放行。即使用户在新标签页直接打开这个 URL，文档也不能执行脚本，也不是应用源。
    - `default-src 'none'` 只放行 data:，存档页面发不出任何网络请求：不能访问 `/api`，不能加载外部追踪像素，也不会通过外链泄露查看行为。
@@ -325,8 +326,8 @@ LIMIT 20
   - 代理用 `net.Dialer.Control` 在真正建立连接时检查目标 IP。检查发生在连接时刻，所以没有 rebinding 的时间差。导航、子资源、XHR、WebSocket（CONNECT）都会经过这一检查。
   - 代理只限制单条连接的传输量。多个任务共用一个 Chrome 进程和一个代理端口，代理分不清连接属于哪个任务，所以不按任务计量总下载量，总量靠任务总超时（90 秒）和第 3 节的资源大小上限兜住。
 - **默认拦截**（用 `netip` 写成显式地址表，每一项都有单测）：
-  - IPv4：0.0.0.0/8、127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、169.254.0.0/16（含元数据地址）、100.64.0.0/10（CGNAT）、198.18.0.0/15、240.0.0.0/4、255.255.255.255、组播 224.0.0.0/4。
-  - IPv6：::/128、::1/128、fe80::/10（link-local）、fc00::/7（ULA）、ff00::/8（组播）、64:ff9b::/96（NAT64）、2002::/16（6to4）。
+  - IPv4：0.0.0.0/8、127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、169.254.0.0/16（含元数据地址）、100.64.0.0/10（CGNAT）、192.0.0.0/24（IETF 协议保留）、192.0.2.0/24、198.51.100.0/24、203.0.113.0/24（TEST-NET）、192.88.99.0/24（6to4 中继）、198.18.0.0/15、240.0.0.0/4、255.255.255.255、组播 224.0.0.0/4。
+  - IPv6：::/128、::1/128、fe80::/10（link-local）、fc00::/7（ULA）、ff00::/8（组播）、64:ff9b::/96（NAT64）、2001::/32（Teredo）、2001:db8::/32（文档示例）、2002::/16（6to4）。
   - IPv4 映射地址 `::ffff:0:0/96` 先用 `netip.Addr.Unmap()` 还原成 IPv4，再按 IPv4 表判断。
 - **允许名单的影响范围**：名单对浏览器里所有页面的请求都生效，不只是收藏的那个内网书签。放行 `192.168.1.0/24` 后，被抓取的外网页面里的 JS 也能访问这个网段。只收藏内网页面时，名单越窄越好。
 - **配置**（启动参数或环境变量，不放在 UI 里，这样会话被盗也不能改）：
@@ -346,14 +347,14 @@ LIMIT 20
 | POST | /api/auth/password | 修改密码（需要当前密码） |
 | GET | /api/bookmarks | `?q=&tag=&page=&page_size=&sort=`，q 对标题、URL、描述、标签做 LIKE 匹配 |
 | POST | /api/bookmarks | `{url, title?, description?, tags[], snapshot_interval_minutes?, snapshot_now=true}`，URL 重复时返回 409 和已有 id |
-| GET | /api/bookmarks/{id} | 详情，含最新快照、最新摘要、进行中的任务 |
+| GET | /api/bookmarks/{id} | 详情，含 `latest_snapshot` 和最近的 `latest_job`（无记录时为 null） |
 | PATCH | /api/bookmarks/{id} | 修改字段、标签、间隔 |
 | DELETE | /api/bookmarks/{id} | 删除（级联删除文件） |
 | POST | /api/bookmarks/{id}/snapshots | 手动抓取，返回 202 和 job |
-| GET | /api/bookmarks/{id}/snapshots | 历史版本列表（不含正文） |
+| GET | /api/bookmarks/{id}/snapshots | `{items:[...]}`，按抓取时间和 ID 倒序，正文单独获取 |
 | POST | /api/bookmarks/{id}/summaries | `{snapshot_id?}`，生成或重新生成摘要，返回 202 |
-| GET | /api/snapshots/{id} | 快照元数据和该快照的摘要 |
-| GET | /api/snapshots/{id}/text | 正文 |
+| GET | /api/snapshots/{id} | 快照元数据和 `summaries`（本阶段为空数组） |
+| GET | /api/snapshots/{id}/text | `{text}` |
 | DELETE | /api/snapshots/{id} | 删除单个版本 |
 | GET | /api/tags | 标签及计数 |
 | PATCH / DELETE | /api/tags/{id} | 重命名或删除标签 |
@@ -375,10 +376,10 @@ LIMIT 20
   - 所有 `/api/*` 响应带 `Cache-Control: no-store`。未登录访问受保护接口返回 401。
   - 时间字段是 Unix 秒。列表为空时返回 `[]`，不返回 `null`。
 - 书签接口：
-  - `snapshot_now` 在阶段 2 加入。阶段 1 带上这个字段会因未知字段返回 400。
+  - 新建时 `snapshot_now` 默认为 true。首次抓取任务与书签在同一 SQLite 事务内创建，提交后唤醒 worker。
   - `GET /api/bookmarks` 的 `sort` 取值为 `newest`（默认）、`oldest`、`title`。`page` 从 1 起，`page_size` 默认 20、上限 100。参数不合法返回 400。`q` 上限 200 个字符，`%`、`_`、`\` 按字面匹配。
-  - 响应为 `{items,total,page,page_size}`。书签对象含 `id,url,title,description,tags,snapshot_interval_minutes,last_checked_at,last_snapshot_at,last_error,created_at,updated_at`。
-  - `PATCH` 只修改请求里出现的字段。`snapshot_interval_minutes` 有三种状态：不出现表示不改，`null` 表示继承全局，数字表示覆盖。间隔只能是 `null`、`0` 或 60 到 525600。空 body 返回 400。
+  - 响应为 `{items,total,page,page_size}`。书签对象含 `id,url,title,description,tags,snapshot_interval_minutes,last_checked_at,last_snapshot_at,last_error,created_at,updated_at`。列表项有快照时附加 `latest_snapshot_id`，有活跃任务时附加 `active_job_status` 和 `active_job_run_at`（任务计划执行时间，Unix 秒；退避重试中的任务该时间在未来，前端据此决定轮询间隔）。
+  - 编辑表单仅提交实际改动的字段，无改动时跳过请求。新建表单提交全部字段。`PATCH` 只修改请求里出现的字段。`snapshot_interval_minutes` 有三种状态：不出现表示不改，`null` 表示继承全局，数字表示覆盖。间隔只能是 `null`、`0` 或 60 到 525600。空 body 返回 400。
   - URL 重复返回 409：`{"error":{"code":"duplicate_url","message":...,"existing_id":N}}`。`PATCH` 改成别的书签的 URL 时同样返回 409。
   - 标题最多 500 个字符，描述最多 5000 个字符。
 - 标签接口：`PATCH /api/tags/{id}` 返回 `{id,name,count,merged}`。`merged` 为 true 时，返回的是被并入的已有标签，`id` 与请求的不同。
@@ -417,7 +418,7 @@ LIMIT 20
 |---|---|---|
 | `--listen` | `BOOKMARK_LISTEN` | `127.0.0.1:8080` |
 | `--data-dir` | `BOOKMARK_DATA_DIR` | `./data`（目录权限 0700，数据库 0600） |
-| `--chrome-path` | | 空，交给 chromedp 自动查找 |
+| `--chrome-path` | | 空，依次在 PATH 寻找独立 Headless Shell、系统 Chromium 或 Chrome；显式路径优先 |
 | `--snapshot-concurrency` | | 2 |
 | `--allow-private-network` / `--allowed-hosts` | `BOOKMARK_ALLOW_PRIVATE_NETWORK` / `BOOKMARK_ALLOWED_HOSTS` | 拦截私有地址 |
 | `--trust-proxy` | | 关 |
@@ -442,7 +443,7 @@ LIMIT 20
 - `build`：先 `web-build`，再 `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/bookmark ./cmd/bookmark`
 - `ensure-dist`：`web/dist/index.html` 不存在时写占位 index.html
 - `test`：先 `ensure-dist`，再 `go test ./...`，再 `cd web && pnpm typecheck && pnpm test`
-- `test-chrome`：`BOOKMARK_TEST_CHROME=1 go test ./internal/snapshot/...`
+- `test-chrome`：先构建发布二进制，再运行浏览器抓取及完整服务测试
 - `lint`：`gofmt -l`、`go vet ./...`、`pnpm lint`
 - `dev-api`：`go run ./cmd/bookmark --data-dir ./data-dev`
 - `dev-web`：`cd web && pnpm dev`
@@ -469,8 +470,8 @@ Vite 跑在 5173，`server.proxy` 把 `/api`、`/archive` 和 `/healthz` 转发�
 
 ### 需要 Chrome 的测试
 
-- 写成普通测试，开头调用 `requireChrome(t)`：没有 `BOOKMARK_TEST_CHROME=1` 或找不到 Chromium 就 Skip。代码在常规运行中照样编译，不会腐坏。
-- 用 httptest 起一个样例站点，包含 CSS、图片、懒加载图和 JS 渲染的内容。测试配置需要放行 loopback。
+- `make test-chrome` 对 PATH 中可用的独立 Shell 和系统 Chromium 分别执行抓取用例。可用 `BOOKMARK_TEST_CHROME_PATH` 固定可执行路径。普通测试只编译这些用例。
+- 受控样页覆盖 JS、滚动懒加载、主文档重定向、附件和策略拒绝。服务测试用独立数据目录启动构建产物，在浏览器中验证新建、轮询、去重、版本切换、离线重开和删除，并在抓取途中终止服务后用同一数据目录重启。
 
 ### 前端
 

@@ -16,3 +16,7 @@
 - 运行时由同一个 Go HTTP 服务提供前端页面、静态资源和 API。部署时只需分发 Go 可执行文件。
 - 常用命令（`make build`、`make test`、`make lint`、`make dev-api`、`make dev-web`）见 [CLAUDE.md](./CLAUDE.md)。
 - 前端使用同源相对路径调用 API。若前端采用客户端路由，页面回退到 `index.html` 的逻辑应保留 API 和静态资源各自的 404 响应。
+
+## 本地配置
+
+- `.claude/` 是 Claude Code 的本地配置目录，例如 `settings.local.json`，可能含个人偏好或凭据，不提交到仓库。项目级的指引写在 [CLAUDE.md](./CLAUDE.md)，不要放进 `.claude/`。

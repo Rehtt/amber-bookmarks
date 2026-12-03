@@ -218,20 +218,31 @@ CREATE UNIQUE INDEX uq_jobs_active ON jobs(kind, bookmark_id, IFNULL(snapshot_id
 
 ### 定时策略
 
-不存 `next_snapshot_at`。每分钟用一条 SQL 算出到期的书签，修改全局间隔后无需批量重算：
+不存 `next_snapshot_at`。每分钟用一条 SQL 算出到期的书签，修改全局间隔后无需批量重算（实现见 `Store.DueBookmarks`）：
 
 ```sql
-SELECT b.id FROM bookmarks b
-WHERE COALESCE(b.snapshot_interval_minutes, :global) > 0
-  AND COALESCE(b.last_checked_at, b.created_at) + COALESCE(b.snapshot_interval_minutes, :global)*60 <= :now
+WITH eff AS (
+  SELECT b.id AS id,
+         COALESCE(b.last_checked_at, b.created_at) AS base,
+         COALESCE(b.snapshot_interval_minutes, :global) AS minutes
+  FROM bookmarks b
+)
+SELECT id FROM eff
+WHERE minutes > 0
+  AND base + MAX(minutes, :min) * 60 <= :now
   AND NOT EXISTS (SELECT 1 FROM jobs j
-                  WHERE j.bookmark_id = b.id AND j.kind = 'snapshot' AND j.status IN ('queued','running'))
-ORDER BY COALESCE(b.last_checked_at, b.created_at) + COALESCE(b.snapshot_interval_minutes, :global)*60
+                  WHERE j.bookmark_id = eff.id AND j.kind = 'snapshot' AND j.status IN ('queued','running'))
+ORDER BY base + MAX(minutes, :min) * 60, id
 LIMIT 20
 ```
 
+- `:min` 是间隔下限（默认 60 分钟）。有效间隔不低于它，开发模式下存进去的 1 分钟间隔换到正式环境，按 60 分钟执行。
+- 全局间隔读取失败（值损坏）时，调度器只在状态变化时记一条 error，恢复后记一条 info，不会每个 tick 刷屏。调度循环（`Runner.scheduleLoop`）启动时先查一次，补上停机期间错过的更新，之后每分钟一次；开发模式每 10 秒一次。
+
 - 到期书签用 `INSERT OR IGNORE` 入队，`trigger=auto`。每轮最多 20 个，避免集中爆发，剩下的由下一轮接上。查询排除已有活跃任务的书签并按到期时间排序，否则 20 个以上的书签在排队或退避时，每轮都会选中同一批，其他到期书签永远轮不到。
-- 间隔最小 60 分钟，全局默认 7 天，全局设为 0 表示关闭自动更新。UI 提供"继承 / 关闭 / 1 天 / 7 天 / 30 天 / 自定义"。
+- 间隔最小 60 分钟（开发模式 1 分钟），全局默认 7 天，全局设为 0 表示关闭自动更新。书签的 UI 提供"继承 / 关闭 / 1 天 / 7 天 / 30 天 / 自定义"，全局设置没有上一级可继承，所以去掉"继承"。
+- 全局间隔存在 `settings` 表的 `snapshot_interval_minutes`（分钟），没有设置过时为 10080。库里的值无法解析时，调度器（`SnapshotIntervalMinutes`）报错、记日志并暂停，不静默回退到默认值，否则损坏的设置会被悄悄掩盖。设置接口（`SnapshotIntervalSetting`）则返回默认值和 `invalid_stored_value: true`，让设置页能显示警告并让用户覆盖它。
+- 调度器查到期之后、入队之前书签被删除时，`EnqueueAuto` 返回 `ErrNotFound`，调度器只记 debug 日志并跳过。
 - 时钟通过接口注入，便于测试。
 
 ## 5. LLM 摘要
@@ -358,10 +369,10 @@ LIMIT 20
 | DELETE | /api/snapshots/{id} | 删除单个版本 |
 | GET | /api/tags | 标签及计数 |
 | PATCH / DELETE | /api/tags/{id} | 重命名或删除标签 |
-| GET | /api/jobs | `?status=&bookmark_id=`，最近的任务 |
-| POST | /api/jobs/{id}/retry | 重试失败任务 |
-| GET | /api/settings | 运行时设置（API key 只返回 `has_api_key` 和末 4 位） |
-| PUT | /api/settings | 更新设置 |
+| GET | /api/jobs | `?status=&bookmark_id=&limit=`，最近的任务，新的在前，响应 `{items, truncated}`，`truncated` 为 true 表示实际任务数超过 `limit`、`items` 只是最近的一部分。`status` 取 `queued/running/done/failed`，`limit` 默认 50、上限 200，参数不合法返回 400。每项是任务字段加 `bookmark_title`、`bookmark_url` |
+| POST | /api/jobs/{id}/retry | 重试失败任务，返回 202 和新任务。该书签已有活跃任务时返回它，失败任务本身不改。任务不存在返回 404，任务不是 `failed` 返回 409 和 `job_not_failed` |
+| GET | /api/settings | 运行时设置：`{snapshot_interval_minutes, min_interval_minutes, max_interval_minutes}`，库里的值损坏时另带 `invalid_stored_value: true`（此时第一项是默认值）。后两项是间隔的合法范围，前端据此校验，不写死。阶段 4 加入摘要和 LLM 字段（API key 只返回 `has_api_key` 和末 4 位） |
+| PUT | /api/settings | 更新设置。目前只接受 `{snapshot_interval_minutes}`，取值为 0 或范围内的分钟数，不接受 `null`，其他情况返回 400 |
 | POST | /api/settings/llm/test | 测试 LLM 连接 |
 | GET | /archive/{sid}/page.html, screenshot.jpg, thumb.jpg, page.mhtml | 存档文件，需要登录，带第 6 节的响应头 |
 | GET | /healthz | 健康检查 |
@@ -405,7 +416,8 @@ LIMIT 20
   - `/bookmarks/:id`：编辑字段、标签、自动更新间隔，最新摘要（含"重新生成"），快照时间线，"立即快照"按钮。
   - `/bookmarks/:id/snapshots/:sid`：查看器。分"页面存档（sandbox iframe）/ 截图 / 正文 / 摘要"四个标签页，可切换上一版或下一版、打开原网址、下载 MHTML。
   - `/tags`：重命名、删除标签。
-  - `/settings`：快照默认间隔、自动摘要开关、LLM 配置和测试、修改密码，以及最近失败任务列表。
+  - `/jobs`：任务列表，按状态筛选，失败的可以重试，有活跃任务时轮询刷新。
+  - `/settings`：快照默认间隔、自动摘要开关、LLM 配置和测试、修改密码。（自动摘要和 LLM 配置在阶段 4 加入。）
 - **主要组件**：`Layout`、`BookmarkCard`、`BookmarkForm`、`TagInput`（基于 `/api/tags` 自动补全）、`SnapshotTimeline`、`ArchiveFrame`（固定 sandbox 属性）、`SummaryPanel`、`JobStatusBadge`、`Pagination`。
 
 ## 11. 配置
@@ -420,6 +432,7 @@ LIMIT 20
 | `--data-dir` | `BOOKMARK_DATA_DIR` | `./data`（目录权限 0700，数据库 0600） |
 | `--chrome-path` | | 空，依次在 PATH 寻找独立 Headless Shell、系统 Chromium 或 Chrome；显式路径优先 |
 | `--snapshot-concurrency` | | 2 |
+| `--dev` | | 关。开发模式：自动更新间隔下限放宽到 1 分钟，调度每 10 秒检查一次，启动时打印警告。`make dev-api` 默认带上，不要用于生产 |
 | `--allow-private-network` / `--allowed-hosts` | `BOOKMARK_ALLOW_PRIVATE_NETWORK` / `BOOKMARK_ALLOWED_HOSTS` | 拦截私有地址 |
 | `--trust-proxy` | | 关 |
 | `--cookie-secure` | | auto |
@@ -487,7 +500,7 @@ Vite 跑在 5173，`server.proxy` 把 `/api`、`/archive` 和 `/healthz` 转发�
 - **阶段 2：手动快照、持久化队列、SSRF 代理、存档查看器**
   - 验证：`make test-chrome`。手动抓取静态博客、SPA 和懒加载图片站点各一个。按第 6 节第 6 条做恶意页面验证。收藏 `http://127.0.0.1:8080/` 应被拦截。抓取中途 kill 进程，重启后任务能恢复。
 - **阶段 3：定时自动更新、每书签覆盖间隔、重试、设置页和任务列表**
-  - 验证：用注入时钟的单测。开发环境临时允许 1 分钟间隔（仅在开发标志下），观察连续抓取和"未变化"去重。断网验证退避重试。
+  - 验证：用注入时钟的单测。用 `--dev`（`make dev-api`）把书签间隔设成 1 分钟，观察连续抓取和"未变化"去重。断网验证退避重试，失败后在任务页重试。
 - **阶段 4：LLM 摘要**（自动和手动，关联快照版本）
   - 验证：httptest 单测。配置真实端点后点"测试连接"。新快照自动生成摘要，未变化时不生成。对历史版本重新生成摘要。
 - **阶段 5（可选，需用户确认再做）**：FTS5 全文搜索快照正文（需确认 modernc 构建包含 FTS5）、每书签保留最近 N 个版本、Netscape 书签 HTML 导入导出。

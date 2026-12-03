@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目状态
 
-网络书签项目。已完成阶段 0（骨架）、阶段 1（认证、书签和标签 CRUD、LIKE 搜索、列表和详情页）以及阶段 2（手动快照、持久化队列、SSRF 代理和存档查看器）。后续阶段见 `ARCHITECTURE.md` 第 13 节。
+网络书签项目。已完成阶段 0（骨架）、阶段 1（认证、书签和标签 CRUD、LIKE 搜索、列表和详情页）、阶段 2（手动快照、持久化队列、SSRF 代理和存档查看器）以及阶段 3（定时自动更新、设置页和任务页）。后续阶段见 `ARCHITECTURE.md` 第 13 节。
 
 技术栈：后端 Go，前端 React + Vite + Tailwind CSS，前端依赖和构建脚本由 pnpm 管理。
 
@@ -17,7 +17,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | `make test` | `go test ./...`，再跑前端 `typecheck` 和 `test`。`web/dist` 缺失时自动写占位页 |
 | `make test-chrome` | 构建服务，运行真实浏览器抓取和查看器测试；通过 PATH 或 `BOOKMARK_TEST_CHROME_PATH` 提供浏览器 |
 | `make lint` | `gofmt -l`、`go vet ./...`、`pnpm lint` |
-| `make dev-api` | 运行后端，监听 `127.0.0.1:8080`，数据目录 `./data-dev` |
+| `make dev-api` | 运行后端，监听 `127.0.0.1:8080`，数据目录 `./data-dev`，带 `--dev`（自动更新间隔下限 1 分钟，调度每 10 秒检查一次） |
 | `make dev-web` | 运行 Vite 开发服务器（5173），把 `/api`、`/archive`、`/healthz` 转发到 8080 |
 
 - 全新 clone 先运行 `make web-install`，之后 `make build`、`make test`、`make lint` 才能跑通（它们都要用 `web/node_modules`）。

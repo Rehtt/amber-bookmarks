@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -22,6 +23,9 @@ import (
 	"bookmark/internal/auth"
 	"bookmark/internal/config"
 	"bookmark/internal/httpapi"
+	"bookmark/internal/jobs"
+	"bookmark/internal/netguard"
+	"bookmark/internal/snapshot"
 	"bookmark/internal/store"
 	"bookmark/web"
 )
@@ -71,9 +75,31 @@ func exitOnParseError(err error) {
 	}
 }
 
+// Keep the lock file in place so every process locks the same inode.
+func lockDataDir(dir string) (*os.File, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "serve.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := tryLock(f); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("无法独占数据目录 %q（可能已被其他服务占用）: %w", dir, err)
+	}
+	return f, nil
+}
+
 func serve(cfg config.Config) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	lock, err := lockDataDir(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 
 	st, err := store.Open(cfg.DataDir)
 	if err != nil {
@@ -92,8 +118,30 @@ func serve(cfg config.Config) error {
 		return err
 	}
 
+	defer ln.Close()
+	policy, err := netguard.NewPolicy(cfg.AllowPrivateNetwork, cfg.AllowedHosts)
+	if err != nil {
+		return err
+	}
+	proxy, err := netguard.NewProxy(policy)
+	if err != nil {
+		return err
+	}
+	defer proxy.Close()
+	capturer := snapshot.NewBrowser(cfg.ChromePath, cfg.UserAgent, policy, proxy)
+	defer capturer.Close()
+	files, err := snapshot.NewFiles(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	runner := jobs.New(jobs.Options{Store: st, Files: files, Capturer: capturer, Concurrency: cfg.SnapshotConcurrency})
+	if err = runner.Start(ctx); err != nil {
+		return err
+	}
+	defer runner.Stop(context.Background())
+
 	srv := &http.Server{
-		Handler:           httpapi.New(httpapi.Deps{Store: st, Auth: authSvc}, web.FS()),
+		Handler:           httpapi.New(httpapi.Deps{Store: st, Auth: authSvc, Runner: runner, Files: files}, web.FS()),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

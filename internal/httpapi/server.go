@@ -9,32 +9,38 @@ import (
 	"net/http"
 
 	"bookmark/internal/auth"
+	"bookmark/internal/jobs"
+	"bookmark/internal/snapshot"
 	"bookmark/internal/store"
 )
 
 // Deps 是 handler 依赖的组件。
 type Deps struct {
-	Store *store.Store
-	Auth  *auth.Service
+	Files  *snapshot.Files
+	Runner *jobs.Runner
+	Store  *store.Store
+	Auth   *auth.Service
 }
 
 const appCSP = "default-src 'self'; img-src 'self' data:; frame-src 'self'; " +
 	"object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
 
 type server struct {
-	store *store.Store
-	auth  *auth.Service
+	files  *snapshot.Files
+	runner *jobs.Runner
+	store  *store.Store
+	auth   *auth.Service
 }
 
 // New 返回完整的 HTTP handler。ui 是前端构建产物的根文件系统。
 func New(deps Deps, ui fs.FS) http.Handler {
-	s := &server{store: deps.Store, auth: deps.Auth}
+	s := &server{store: deps.Store, auth: deps.Auth, files: deps.Files, runner: deps.Runner}
 
 	// 安全头按路由挂载，不按请求路径的前缀豁免。
 	// 按前缀判断不可靠：r.URL.Path 是解码后的路径，而 ServeMux 按转义路径路由，
 	// "/archive/..%2fbookmarks/1" 会被中间件当成存档路径，却由 SPA handler 返回 index.html，
 	// 结果是应用页没有 X-Frame-Options 和 CSP。
-	// 阶段 2 的 /archive/ 路由单独注册，不经过 withSecurityHeaders，由它自己设置响应头。
+	// 存档文件单独注册，在鉴权后设置自己的响应头。
 	api := func(h http.Handler) http.Handler { return withSecurityHeaders(noStore(h)) }
 	authed := func(h http.HandlerFunc) http.Handler { return api(s.requireAuth(h)) }
 	public := func(h http.HandlerFunc) http.Handler { return api(h) }
@@ -55,6 +61,15 @@ func New(deps Deps, ui fs.FS) http.Handler {
 	mux.Handle("GET /api/bookmarks/{id}", authed(s.handleGetBookmark))
 	mux.Handle("PATCH /api/bookmarks/{id}", authed(s.handleUpdateBookmark))
 	mux.Handle("DELETE /api/bookmarks/{id}", authed(s.handleDeleteBookmark))
+
+	mux.Handle("POST /api/bookmarks/{id}/snapshots", authed(s.handleCapture))
+	mux.Handle("GET /api/bookmarks/{id}/snapshots", authed(s.handleHistory))
+	mux.Handle("GET /api/snapshots/{id}", authed(s.handleSnapshot))
+	mux.Handle("DELETE /api/snapshots/{id}", authed(s.handleDeleteSnapshot))
+	mux.Handle("GET /api/snapshots/{id}/text", authed(s.handleText))
+	for _, name := range []string{snapshot.FilePage, snapshot.FileMHTML, snapshot.FileScreenshot, snapshot.FileThumb} {
+		mux.Handle("GET /archive/{id}/"+name, archiveHeaders(noStore(s.requireAuth(func(w http.ResponseWriter, r *http.Request) { s.serveArchive(w, r, name) }))))
+	}
 
 	mux.Handle("GET /api/tags", authed(s.handleListTags))
 	mux.Handle("PATCH /api/tags/{id}", authed(s.handleRenameTag))
@@ -88,6 +103,18 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "same-origin")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// archiveHeaders 给 /archive/* 的所有响应加安全响应头，包括鉴权失败和找不到快照的错误响应。
+func archiveHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", archiveCSP)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
 		next.ServeHTTP(w, r)
 	})
 }

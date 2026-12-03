@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -17,6 +19,8 @@ import (
 	"time"
 
 	"bookmark/internal/auth"
+	"bookmark/internal/jobs"
+	"bookmark/internal/snapshot"
 	"bookmark/internal/store"
 )
 
@@ -26,6 +30,7 @@ const (
 )
 
 type testEnv struct {
+	files *snapshot.Files
 	t     *testing.T
 	srv   *httptest.Server
 	auth  *auth.Service
@@ -66,9 +71,14 @@ func newEnv(t *testing.T) *testEnv {
 		t.Fatal(err)
 	}
 	ui := fstest.MapFS{"index.html": {Data: []byte(indexHTML)}}
-	srv := httptest.NewServer(New(Deps{Store: st, Auth: a}, ui))
+	files, err := snapshot.NewFiles(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := jobs.New(jobs.Options{Store: st, Files: files})
+	srv := httptest.NewServer(New(Deps{Store: st, Auth: a, Files: files, Runner: runner}, ui))
 	t.Cleanup(srv.Close)
-	return &testEnv{t: t, srv: srv, auth: a, store: st, clock: clk}
+	return &testEnv{t: t, srv: srv, auth: a, store: st, clock: clk, files: files}
 }
 
 // client 是带 cookie jar 的客户端，模拟一个浏览器。
@@ -356,7 +366,7 @@ func TestRequestBodyValidation(t *testing.T) {
 		{"Content-Type 是 text/plain", `{"url":"https://a.example/"}`, map[string]string{"Content-Type": "text/plain"}, 415, "unsupported_media_type"},
 		{"带 charset 的 JSON 可接受", `{"url":"https://charset.example/"}`, map[string]string{"Content-Type": "application/json; charset=utf-8"}, 201, ""},
 		{"不是 JSON", `not json`, nil, 400, "invalid_json"},
-		{"未知字段", `{"url":"https://a.example/","snapshot_now":true}`, nil, 400, "invalid_json"},
+		{"未知字段", `{"url":"https://a.example/","unknown_option":true}`, nil, 400, "invalid_json"},
 		{"JSON 后有多余内容", `{"url":"https://a.example/"}{"x":1}`, nil, 400, "invalid_json"},
 		{"类型不对", `{"url":123}`, nil, 400, "invalid_json"},
 		{"body 过大", `{"url":"https://a.example/","description":"` + strings.Repeat("x", 1<<20) + `"}`, nil, 413, "request_too_large"},
@@ -734,4 +744,108 @@ func TestAPIResponsesAreNotCachedAndCarrySecurityHeaders(t *testing.T) {
 	if r.StatusCode != 401 || r.Header.Get("Cache-Control") != "no-store" || r.Header.Get("X-Frame-Options") != "DENY" {
 		t.Errorf("401 响应头 = %v", r.Header)
 	}
+}
+
+func TestSnapshotAPI(t *testing.T) {
+	e := newEnv(t)
+	c := e.loggedIn()
+	b := c.createBookmark(map[string]any{"url": "https://article.example/"})
+	detail := fmt.Sprintf("/api/bookmarks/%d", b.ID)
+	latest, err := e.store.LatestJob(t.Context(), store.JobKindSnapshot, b.ID)
+	if err != nil || latest.Trigger != store.TriggerCreate {
+		t.Fatalf("initial job: %+v, %v", latest, err)
+	}
+	r := c.postJSON(detail+"/snapshots", nil)
+	mustStatus(t, r, 202)
+	var manual store.Job
+	r.json(&manual)
+	if manual.ID != latest.ID || manual.Trigger != store.TriggerManual {
+		t.Fatal(manual)
+	}
+	skipped := c.createBookmark(map[string]any{"url": "https://skip.example/", "snapshot_now": false})
+	if _, err = e.store.LatestJob(t.Context(), store.JobKindSnapshot, skipped.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal("unexpected first job", err)
+	}
+
+	staged, err := e.files.Stage(b.ID, "version", snapshot.Content{HTML: []byte("<p>Saved</p>"), MHTML: []byte("MHTML"), Screenshot: []byte("image"), Thumb: []byte("thumb")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := staged.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	sn, err := e.store.InsertSnapshot(t.Context(), store.NewSnapshot{BookmarkID: b.ID, Dir: staged.Dir(), Text: "Saved", FinalURL: b.URL, HasMHTML: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := fmt.Sprintf("/api/snapshots/%d", sn.ID)
+	archive := fmt.Sprintf("/archive/%d/", sn.ID)
+	anon := e.newClient()
+	for _, p := range []string{api, api + "/text", detail + "/snapshots", archive + "page.html", archive + "page.mhtml", archive + "screenshot.jpg", archive + "thumb.jpg"} {
+		mustStatus(t, anon.get(p), 401)
+	}
+	for _, tc := range []struct{ path, contains string }{{detail + "/snapshots", `"id":`}, {detail, `"latest_snapshot":{`}, {"/api/bookmarks", `"latest_snapshot_id":`}, {api, `"summaries":[]`}, {api + "/text", `"text":"Saved"`}} {
+		r := c.get(tc.path)
+		mustStatus(t, r, 200)
+		if !bytes.Contains(r.body, []byte(tc.contains)) {
+			t.Fatalf("%s: %s", tc.path, r.body)
+		}
+	}
+	for _, name := range []string{"page.html", "page.mhtml", "screenshot.jpg", "thumb.jpg"} {
+		r := c.get(archive + name)
+		mustStatus(t, r, 200)
+		if r.Header.Get("X-Frame-Options") == "DENY" || r.Header.Get("Content-Security-Policy") != archiveCSP || r.Header.Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("archive headers: %v", r.Header)
+		}
+		if name == "page.mhtml" && (r.Header.Get("Content-Type") != "application/octet-stream" || !strings.HasPrefix(r.Header.Get("Content-Disposition"), "attachment")) {
+			t.Fatal(r.Header)
+		}
+	}
+	mustStatus(t, c.del(api), 204)
+	mustStatus(t, c.get(archive+"page.html"), 404)
+	if _, err := e.files.Open(staged.Dir(), "page.html"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("file remained: %v", err)
+	}
+}
+
+// 无请求体的触发请求不管用 Content-Length: 0 还是 chunked，都应该返回 202。
+func TestCaptureAcceptsEmptyChunkedBody(t *testing.T) {
+	e := newEnv(t)
+	c := e.loggedIn()
+	b := c.createBookmark(map[string]any{"url": "https://article.example/"})
+	path := fmt.Sprintf("/api/bookmarks/%d/snapshots", b.ID)
+
+	req, err := http.NewRequest("POST", e.srv.URL+path, io.NopCloser(strings.NewReader("")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.ContentLength != -1 && req.ContentLength != 0 {
+		t.Fatalf("ContentLength = %d", req.ContentLength)
+	}
+	req.ContentLength = -1
+	resp, err := c.c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 202 {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d: %s", resp.StatusCode, body)
+	}
+}
+
+// 鉴权失败和找不到快照的错误响应也要带存档的安全响应头。
+func TestArchiveErrorResponsesHaveSecurityHeaders(t *testing.T) {
+	e := newEnv(t)
+	check := func(name string, r result, status int) {
+		t.Helper()
+		if r.StatusCode != status {
+			t.Fatalf("%s: status = %d", name, r.StatusCode)
+		}
+		if r.Header.Get("Content-Security-Policy") != archiveCSP || r.Header.Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("%s: 缺少安全响应头: %v", name, r.Header)
+		}
+	}
+	check("未登录", e.newClient().get("/archive/999/page.html"), 401)
+	check("快照不存在", e.loggedIn().get("/archive/999/page.html"), 404)
 }

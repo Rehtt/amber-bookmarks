@@ -48,7 +48,7 @@ func TestSPA(t *testing.T) {
 		{"assets 目录本身", "GET", "/assets", 404, "", "", false},
 		{"assets 目录带斜杠", "GET", "/assets/", 404, "", "", false},
 		{"缺失的 favicon", "GET", "/favicon.ico", 404, "", "", false},
-		{"存档路径不回退", "GET", "/archive/1/page.html", 404, "", "", false},
+		{"存档路径不回退", "GET", "/archive/1/missing.html", 404, "", "", false},
 		// 不带点的路径只靠保留前缀判断，删掉 /archive 前缀时这条会失败。
 		{"存档路径不带点也不回退", "GET", "/archive/1", 404, "", "", false},
 		{"存档根路径", "GET", "/archive", 404, "", "", false},
@@ -112,7 +112,7 @@ func TestSecurityHeaders(t *testing.T) {
 	h := New(Deps{}, testUI())
 	paths := []string{
 		"/", "/bookmarks/1", "/api/x", "/healthz", "/assets/app-abc.js",
-		"/archive/1", "/archive/1/page.html",
+		"/archive/1", "/archive/1/missing.html",
 		// 解码后以 /archive/ 开头，但 mux 按转义路径路由，实际由 SPA handler 响应 index.html。
 		"/archive/..%2fbookmarks/1", "/archive/x/..%2f..%2f", "/archive%2f..%2fsettings",
 		"/api%2fx",
@@ -127,6 +127,3 @@ func TestSecurityHeaders(t *testing.T) {
 		}
 	}
 }
-
-// 阶段 2 加存档 handler 时，补一条测试：存档响应不能带 X-Frame-Options: DENY 和 frame-ancestors 'none'，
-// 否则应用页的 iframe 无法显示存档。存档路由必须注册在 withSecurityHeaders 之外。

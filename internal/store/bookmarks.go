@@ -41,6 +41,7 @@ func (e *DuplicateError) Error() string {
 
 // NewBookmark 是创建书签的输入。
 type NewBookmark struct {
+	SnapshotNow             bool
 	URL                     string
 	Title                   string
 	Description             string
@@ -145,6 +146,12 @@ func (s *Store) CreateBookmark(ctx context.Context, in NewBookmark) (*Bookmark, 
 	}
 	if err := setTags(ctx, tx, id, tags); err != nil {
 		return nil, err
+	}
+	if in.SnapshotNow {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO jobs(kind, bookmark_id, trigger, status, max_attempts, run_at, created_at)
+            VALUES(?, ?, ?, 'queued', ?, ?, ?)`, JobKindSnapshot, id, TriggerCreate, DefaultMaxAttempts, now, now); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err

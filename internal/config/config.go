@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strconv"
 )
 
 const (
@@ -14,10 +15,15 @@ const (
 
 // Config 是 serve 的进程级配置。
 type Config struct {
-	Listen       string
-	DataDir      string
-	TrustProxy   bool   // 为真时认 X-Forwarded-Proto 来判断是否 HTTPS
-	CookieSecure string // auto / true / false
+	ChromePath          string
+	SnapshotConcurrency int
+	AllowedHosts        string
+	AllowPrivateNetwork bool
+	UserAgent           string
+	Listen              string
+	DataDir             string
+	TrustProxy          bool   // 为真时认 X-Forwarded-Proto 来判断是否 HTTPS
+	CookieSecure        string // auto / true / false
 }
 
 // Parse 解析 serve 子命令的参数。getenv 通常是 os.Getenv，测试时可以替换。
@@ -31,7 +37,29 @@ func Parse(args []string, getenv func(string) string, output io.Writer) (Config,
 	fs.BoolVar(&c.TrustProxy, "trust-proxy", false, "信任反向代理的 X-Forwarded-Proto，用于判断 cookie 是否加 Secure")
 	fs.StringVar(&c.CookieSecure, "cookie-secure", "auto", "会话 cookie 是否加 Secure：auto、true 或 false")
 
+	fs.StringVar(&c.ChromePath, "chrome-path", "", "抓取浏览器的可执行文件路径")
+	fs.IntVar(&c.SnapshotConcurrency, "snapshot-concurrency", 2, "并发快照任务数")
+	fs.StringVar(&c.UserAgent, "user-agent", "", "抓取浏览器的 User-Agent")
+	fs.StringVar(&c.AllowedHosts, "allowed-hosts", getenv("BOOKMARK_ALLOWED_HOSTS"), "允许抓取的主机名或 CIDR，以逗号分隔")
+	fs.BoolVar(&c.AllowPrivateNetwork, "allow-private-network", false, "允许抓取私有网络（环境变量 BOOKMARK_ALLOW_PRIVATE_NETWORK）")
 	if err := parse(fs, args, output); err != nil {
+		return Config{}, err
+	}
+	// 命令行优先：只有没传 flag 时才看环境变量，非法的环境变量因此不会挡住显式覆盖。
+	privateSet := false
+	fs.Visit(func(f *flag.Flag) { privateSet = privateSet || f.Name == "allow-private-network" })
+	if v := getenv("BOOKMARK_ALLOW_PRIVATE_NETWORK"); !privateSet && v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			err = fmt.Errorf("BOOKMARK_ALLOW_PRIVATE_NETWORK: %w", err)
+			reportError(fs, output, err)
+			return Config{}, err
+		}
+		c.AllowPrivateNetwork = b
+	}
+	if c.SnapshotConcurrency < 1 {
+		err := fmt.Errorf("--snapshot-concurrency 必须为正整数")
+		reportError(fs, output, err)
 		return Config{}, err
 	}
 	switch c.CookieSecure {

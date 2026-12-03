@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -100,13 +101,13 @@ func TestMigrateBackupBeforePending(t *testing.T) {
 	}
 
 	var v int
-	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil || v != 2 {
-		t.Fatalf("user_version = %d, err = %v, want 2", v, err)
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil || v != len(migs) {
+		t.Fatalf("user_version = %d, err = %v, want %d", v, err, len(migs))
 	}
 	if _, err := s.db.Exec(`INSERT INTO extra VALUES(1)`); err != nil {
 		t.Errorf("迁移后的表不可用: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "backups", "pre-v1-42.db")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "backups", fmt.Sprintf("pre-v%d-42.db", len(migs)-1))); err != nil {
 		t.Errorf("缺少迁移前备份: %v", err)
 	}
 
@@ -125,14 +126,14 @@ func TestMigrateFailureRollsBack(t *testing.T) {
 	defer s.Close()
 
 	migs, _ := loadMigrations()
-	bad := append(migs, migration{Version: 2, Name: "0002_bad.sql", SQL: `CREATE TABLE ok_table(x); THIS IS NOT SQL`})
+	bad := append(migs, migration{Version: len(migs) + 1, Name: "test_bad.sql", SQL: `CREATE TABLE ok_table(x); THIS IS NOT SQL`})
 	if err := migrate(ctx, s.db, dir, bad, time.Now()); err == nil {
 		t.Fatal("期望迁移失败")
 	}
 	var v int
 	s.db.QueryRow(`PRAGMA user_version`).Scan(&v)
-	if v != 1 {
-		t.Errorf("失败后 user_version = %d, want 1", v)
+	if v != len(migs) {
+		t.Errorf("失败后 user_version = %d, want %d", v, len(migs))
 	}
 	if _, err := s.db.Exec(`SELECT * FROM ok_table`); err == nil {
 		t.Error("失败的迁移不应留下部分结果")

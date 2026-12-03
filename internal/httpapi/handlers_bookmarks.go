@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -20,6 +21,9 @@ const (
 )
 
 type bookmarkJSON struct {
+	LatestSnapshotID        int64    `json:"latest_snapshot_id,omitempty"`
+	ActiveJobStatus         string   `json:"active_job_status,omitempty"`
+	ActiveJobRunAt          int64    `json:"active_job_run_at,omitempty"`
 	ID                      int64    `json:"id"`
 	URL                     string   `json:"url"`
 	Title                   string   `json:"title"`
@@ -67,8 +71,9 @@ func pathID(r *http.Request) (int64, bool) {
 }
 
 func (s *server) handleCreateBookmark(w http.ResponseWriter, r *http.Request) {
-	// snapshot_now 在阶段 2 加入，当前带上会因未知字段被拒绝。
+
 	var req struct {
+		SnapshotNow             *bool    `json:"snapshot_now"`
 		URL                     string   `json:"url"`
 		Title                   string   `json:"title"`
 		Description             string   `json:"description"`
@@ -94,12 +99,13 @@ func (s *server) handleCreateBookmark(w http.ResponseWriter, r *http.Request) {
 	}
 	b, err := s.store.CreateBookmark(r.Context(), store.NewBookmark{
 		URL: req.URL, Title: title, Description: desc, Tags: req.Tags,
-		SnapshotIntervalMinutes: req.SnapshotIntervalMinutes,
+		SnapshotIntervalMinutes: req.SnapshotIntervalMinutes, SnapshotNow: req.SnapshotNow == nil || *req.SnapshotNow,
 	})
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return
 	}
+	s.runner.Wake()
 	writeJSON(w, http.StatusCreated, toBookmarkJSON(*b))
 }
 
@@ -114,7 +120,21 @@ func (s *server) handleGetBookmark(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toBookmarkJSON(*b))
+	job, err := s.store.LatestJob(r.Context(), store.JobKindSnapshot, id)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	latest, err := s.store.LatestSnapshot(r.Context(), id)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		bookmarkJSON
+		LatestJob      *store.Job      `json:"latest_job"`
+		LatestSnapshot *store.Snapshot `json:"latest_snapshot"`
+	}{toBookmarkJSON(*b), job, latest})
 }
 
 func (s *server) handleUpdateBookmark(w http.ResponseWriter, r *http.Request) {
@@ -177,7 +197,7 @@ func (s *server) handleDeleteBookmark(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "书签不存在")
 		return
 	}
-	if err := s.store.DeleteBookmark(r.Context(), id); err != nil {
+	if err := s.runner.DeleteBookmark(r.Context(), id); err != nil {
 		s.writeStoreError(w, r, err)
 		return
 	}
@@ -210,9 +230,26 @@ func (s *server) handleListBookmarks(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	ids := make([]int64, len(res.Items))
+	for i, b := range res.Items {
+		ids[i] = b.ID
+	}
+	active, err := s.store.ActiveJobs(r.Context(), ids)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	latest, err := s.store.LatestSnapshotIDs(r.Context(), ids)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
 	items := make([]bookmarkJSON, len(res.Items))
 	for i, b := range res.Items {
 		items[i] = toBookmarkJSON(b)
+		items[i].LatestSnapshotID = latest[b.ID]
+		items[i].ActiveJobStatus = active[b.ID].Status
+		items[i].ActiveJobRunAt = active[b.ID].RunAt
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items": items, "total": res.Total, "page": res.Page, "page_size": res.PageSize,

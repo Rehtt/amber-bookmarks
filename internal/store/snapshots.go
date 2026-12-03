@@ -1,0 +1,276 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"unicode/utf8"
+)
+
+// 快照的触发方式。
+const (
+	TriggerCreate = "create"
+	TriggerManual = "manual"
+	TriggerAuto   = "auto"
+)
+
+// Snapshot 是一个已保存的版本，不含正文（正文用 SnapshotText 单独读取）。
+type Snapshot struct {
+	ID          int64  `json:"id"`
+	BookmarkID  int64  `json:"bookmark_id"`
+	CapturedAt  int64  `json:"captured_at"`
+	FinalURL    string `json:"final_url"`
+	HTTPStatus  int    `json:"http_status"`
+	PageTitle   string `json:"page_title"`
+	ContentHash string `json:"-"`
+	Dir         string `json:"-"` // 相对数据目录，例如 snapshots/12/000...
+	HTMLSize    int64  `json:"html_size"`
+	HasMHTML    bool   `json:"has_mhtml"`
+	Trigger     string `json:"trigger"`
+	DurationMS  int64  `json:"duration_ms"`
+}
+
+// NewSnapshot 是保存快照的输入。
+type NewSnapshot struct {
+	BookmarkID  int64
+	FinalURL    string
+	HTTPStatus  int
+	PageTitle   string
+	Description string // 页面的 meta description，用来补全书签的空描述
+	ContentHash string
+	Dir         string
+	HTMLSize    int64
+	HasMHTML    bool
+	Text        string
+	Trigger     string
+	DurationMS  int64
+}
+
+const snapshotCols = `id, bookmark_id, captured_at, final_url, http_status, page_title, content_hash,
+	dir, html_size, has_mhtml, trigger, duration_ms`
+
+func scanSnapshot(r rowScanner) (Snapshot, error) {
+	var s Snapshot
+	var hasMHTML int
+	err := r.Scan(&s.ID, &s.BookmarkID, &s.CapturedAt, &s.FinalURL, &s.HTTPStatus, &s.PageTitle, &s.ContentHash,
+		&s.Dir, &s.HTMLSize, &hasMHTML, &s.Trigger, &s.DurationMS)
+	s.HasMHTML = hasMHTML != 0
+	return s, err
+}
+
+func truncateRunes(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	return string([]rune(s)[:n])
+}
+
+// 与 API 对标题、描述的长度限制一致。
+const (
+	maxBookmarkTitle       = 500
+	maxBookmarkDescription = 5000
+)
+
+// InsertSnapshot 保存一个新版本，并在同一个事务里更新书签：
+// 标题或描述为空时用页面的补全，记录检查时间和快照时间，清空 last_error。
+// 书签已被删除时返回 ErrNotFound，调用方应删除已落盘的文件。
+func (s *Store) InsertSnapshot(ctx context.Context, in NewSnapshot) (*Snapshot, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var one int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM bookmarks WHERE id = ?`, in.BookmarkID).Scan(&one); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+
+	now := s.unix()
+	id, err := insertVersion(ctx, tx, in, now)
+	if err != nil {
+		return nil, err
+	}
+	if err = updateAfterCapture(ctx, tx, in, now, true); err != nil {
+		return nil, err
+	}
+	sn, err := scanSnapshot(tx.QueryRowContext(ctx, `SELECT `+snapshotCols+` FROM snapshots WHERE id = ?`, id))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &sn, nil
+}
+
+func insertVersion(ctx context.Context, tx *sql.Tx, in NewSnapshot, now int64) (int64, error) {
+	hasMHTML := 0
+	if in.HasMHTML {
+		hasMHTML = 1
+	}
+	res, err := tx.ExecContext(ctx, `
+		INSERT INTO snapshots(bookmark_id, captured_at, final_url, http_status, page_title, content_hash,
+			dir, html_size, has_mhtml, text, trigger, duration_ms)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		in.BookmarkID, now, in.FinalURL, in.HTTPStatus, in.PageTitle, in.ContentHash,
+		in.Dir, in.HTMLSize, hasMHTML, in.Text, in.Trigger, in.DurationMS)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func updateAfterCapture(ctx context.Context, tx *sql.Tx, in NewSnapshot, now int64, created bool) error {
+	title := truncateRunes(in.PageTitle, maxBookmarkTitle)
+	desc := truncateRunes(in.Description, maxBookmarkDescription)
+	// 只有补全了书签字段时才更新书签的修改时间。
+	_, err := tx.ExecContext(ctx, `
+		UPDATE bookmarks SET
+			updated_at = CASE WHEN (title = '' AND ? != '') OR (description = '' AND ? != '') THEN ? ELSE updated_at END,
+			title = CASE WHEN title = '' THEN ? ELSE title END,
+			description = CASE WHEN description = '' THEN ? ELSE description END,
+			last_checked_at = ?, last_snapshot_at = CASE WHEN ? THEN ? ELSE last_snapshot_at END, last_error = NULL
+		WHERE id = ?`,
+		title, desc, now, title, desc, now, created, now, in.BookmarkID)
+	return err
+}
+
+// CompleteSnapshot commits the version, bookmark metadata and job outcome together.
+// created is true only after the transaction referencing the staged files commits.
+func (s *Store) CompleteSnapshot(ctx context.Context, jobID int64, in NewSnapshot) (created bool, err error) {
+	err = s.withRunningAttempt(ctx, jobID, func(tx *sql.Tx, job Job, now int64) error {
+		bid := job.BookmarkID
+		if job.Kind != JobKindSnapshot || bid != in.BookmarkID {
+			return ErrNotFound
+		}
+		var hash string
+		err := tx.QueryRowContext(ctx, `SELECT content_hash FROM snapshots WHERE bookmark_id=? ORDER BY captured_at DESC,id DESC LIMIT 1`, bid).Scan(&hash)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		created = errors.Is(err, sql.ErrNoRows) || hash != in.ContentHash
+		result := ResultUnchanged
+		if created {
+			if _, err = insertVersion(ctx, tx, in, now); err != nil {
+				return err
+			}
+			result = ResultCreated
+		}
+		if err = updateAfterCapture(ctx, tx, in, now, created); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE jobs SET status='done', result=?, last_error=NULL, finished_at=? WHERE id=?`, result, now, jobID)
+		return err
+	})
+	return created && err == nil, err
+}
+
+// MarkChecked 记录一次成功但内容未变化的检查：更新检查时间并清空 last_error。
+func (s *Store) MarkChecked(ctx context.Context, bookmarkID int64) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE bookmarks SET last_checked_at = ?, last_error = NULL WHERE id = ?`, s.unix(), bookmarkID)
+	return err
+}
+
+// MarkFailed 记录最终失败：写 last_error 并更新检查时间，防止定时器反复重抓失败的站点。
+func (s *Store) MarkFailed(ctx context.Context, bookmarkID int64, msg string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE bookmarks SET last_checked_at = ?, last_error = ? WHERE id = ?`, s.unix(), msg, bookmarkID)
+	return err
+}
+
+// GetSnapshot 返回一个版本，不存在时返回 ErrNotFound。
+func (s *Store) GetSnapshot(ctx context.Context, id int64) (*Snapshot, error) {
+	sn, err := scanSnapshot(s.db.QueryRowContext(ctx, `SELECT `+snapshotCols+` FROM snapshots WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &sn, nil
+}
+
+// LatestSnapshot 返回书签最新的版本，没有时返回 ErrNotFound。
+func (s *Store) LatestSnapshot(ctx context.Context, bookmarkID int64) (*Snapshot, error) {
+	sn, err := scanSnapshot(s.db.QueryRowContext(ctx, `SELECT `+snapshotCols+` FROM snapshots
+		WHERE bookmark_id = ? ORDER BY captured_at DESC, id DESC LIMIT 1`, bookmarkID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &sn, nil
+}
+
+// ListSnapshots 返回书签的全部版本，最新的在前。书签没有快照时返回空切片。
+func (s *Store) ListSnapshots(ctx context.Context, bookmarkID int64) ([]Snapshot, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+snapshotCols+` FROM snapshots
+		WHERE bookmark_id = ? ORDER BY captured_at DESC, id DESC`, bookmarkID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Snapshot{}
+	for rows.Next() {
+		sn, err := scanSnapshot(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sn)
+	}
+	return out, rows.Err()
+}
+
+// SnapshotText 返回快照的正文。
+func (s *Store) SnapshotText(ctx context.Context, id int64) (string, error) {
+	var text string
+	err := s.db.QueryRowContext(ctx, `SELECT text FROM snapshots WHERE id = ?`, id).Scan(&text)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return text, err
+}
+
+// DeleteSnapshot 删除一个版本，返回它的目录（相对数据目录），由调用方删除文件。
+func (s *Store) DeleteSnapshot(ctx context.Context, id int64) (dir string, err error) {
+	err = s.db.QueryRowContext(ctx, `DELETE FROM snapshots WHERE id = ? RETURNING dir`, id).Scan(&dir)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return dir, err
+}
+
+// SnapshotDirs 返回全部快照的目录，启动时用来清理孤儿目录。
+func (s *Store) SnapshotDirs(ctx context.Context) ([]string, error) {
+	return queryColumn[string](ctx, s.db, `SELECT dir FROM snapshots`)
+}
+
+// BookmarkIDs 返回全部书签的 id。
+func (s *Store) BookmarkIDs(ctx context.Context) ([]int64, error) {
+	return queryColumn[int64](ctx, s.db, `SELECT id FROM bookmarks`)
+}
+
+func queryColumn[T any](ctx context.Context, db *sql.DB, query string) ([]T, error) {
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []T
+	for rows.Next() {
+		var v T
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}

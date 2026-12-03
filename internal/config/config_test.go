@@ -21,22 +21,31 @@ func TestParse(t *testing.T) {
 		want    Config
 		wantErr bool
 	}{
-		{"默认值", nil, nil, Config{DefaultListen, DefaultDataDir, false, "auto"}, false},
+		{"默认值", nil, nil, Config{Listen: DefaultListen, DataDir: DefaultDataDir, TrustProxy: false, CookieSecure: "auto", SnapshotConcurrency: 2}, false},
 		{
 			"环境变量覆盖默认值", nil,
 			map[string]string{"BOOKMARK_LISTEN": "0.0.0.0:9000", "BOOKMARK_DATA_DIR": "/var/lib/bm"},
-			Config{"0.0.0.0:9000", "/var/lib/bm", false, "auto"}, false,
+			Config{Listen: "0.0.0.0:9000", DataDir: "/var/lib/bm", TrustProxy: false, CookieSecure: "auto", SnapshotConcurrency: 2}, false,
 		},
 		{
 			"flag 覆盖环境变量",
 			[]string{"--listen", "127.0.0.1:1234", "--data-dir=/tmp/x"},
 			map[string]string{"BOOKMARK_LISTEN": "0.0.0.0:9000", "BOOKMARK_DATA_DIR": "/var/lib/bm"},
-			Config{"127.0.0.1:1234", "/tmp/x", false, "auto"}, false,
+			Config{Listen: "127.0.0.1:1234", DataDir: "/tmp/x", TrustProxy: false, CookieSecure: "auto", SnapshotConcurrency: 2}, false,
 		},
 		{
 			"代理和 cookie 参数", []string{"--trust-proxy", "--cookie-secure=true"}, nil,
-			Config{DefaultListen, DefaultDataDir, true, "true"}, false,
+			Config{Listen: DefaultListen, DataDir: DefaultDataDir, TrustProxy: true, CookieSecure: "true", SnapshotConcurrency: 2}, false,
 		},
+		{
+			"环境变量允许私有网络", nil, map[string]string{"BOOKMARK_ALLOW_PRIVATE_NETWORK": "true"},
+			Config{Listen: DefaultListen, DataDir: DefaultDataDir, CookieSecure: "auto", SnapshotConcurrency: 2, AllowPrivateNetwork: true}, false,
+		},
+		{
+			"flag 覆盖环境变量，即使环境变量不合法", []string{"--allow-private-network=false"}, map[string]string{"BOOKMARK_ALLOW_PRIVATE_NETWORK": "yes"},
+			Config{Listen: DefaultListen, DataDir: DefaultDataDir, CookieSecure: "auto", SnapshotConcurrency: 2}, false,
+		},
+		{"环境变量不合法", nil, map[string]string{"BOOKMARK_ALLOW_PRIVATE_NETWORK": "yes"}, Config{}, true},
 		{"cookie-secure 取值无效", []string{"--cookie-secure=maybe"}, nil, Config{}, true},
 		{"未知参数", []string{"--nope"}, nil, Config{}, true},
 		{"多余的位置参数", []string{"extra"}, nil, Config{}, true},
@@ -112,5 +121,12 @@ func TestParsePasswd(t *testing.T) {
 	var out bytes.Buffer
 	if _, err := ParsePasswd([]string{"extra"}, env(nil), &out); err == nil || !strings.Contains(out.String(), "多余的参数") {
 		t.Errorf("多余参数 err = %v, out = %q", err, out.String())
+	}
+}
+
+func TestParseInvalidPrivateNetworkEnvNamesVariable(t *testing.T) {
+	_, err := Parse(nil, env(map[string]string{"BOOKMARK_ALLOW_PRIVATE_NETWORK": "yes"}), io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "BOOKMARK_ALLOW_PRIVATE_NETWORK") {
+		t.Fatalf("错误应包含变量名: %v", err)
 	}
 }

@@ -1,0 +1,119 @@
+import { useState } from 'react'
+import type { BookmarkInput } from '../api/types'
+import { btnPrimary, input, label } from '../lib/ui'
+import ErrorNotice from './ErrorNotice'
+import IntervalSelect from './IntervalSelect'
+import TagInput from './TagInput'
+
+interface Props {
+  initial: BookmarkInput
+  submitLabel: string
+  pending: boolean
+  /** 提交失败时由调用方传入的服务端错误 */
+  error?: unknown
+  onSubmit: (input: BookmarkInput) => void
+  /** 渲染在提交按钮旁边，例如取消或删除 */
+  children?: React.ReactNode
+}
+
+const MIN_INTERVAL = 60
+const MAX_INTERVAL = 525600
+
+function validate(v: BookmarkInput): string | null {
+  if (!v.url.trim()) return '请输入 URL'
+  const m = v.snapshot_interval_minutes
+  if (m !== null && m !== 0) {
+    if (!Number.isInteger(m) || m < MIN_INTERVAL || m > MAX_INTERVAL) {
+      return `自动更新间隔需要是 ${MIN_INTERVAL} 到 ${MAX_INTERVAL} 之间的整数分钟`
+    }
+  }
+  return null
+}
+
+/** 新建和编辑共用。组件内部持有表单状态，调用方想重置时改 key。 */
+export default function BookmarkForm({ initial, submitLabel, pending, error, onSubmit, children }: Props) {
+  const [values, setValues] = useState(initial)
+  const [localError, setLocalError] = useState<string | null>(null)
+  const set = <K extends keyof BookmarkInput>(k: K, v: BookmarkInput[K]) => setValues((s) => ({ ...s, [k]: v }))
+
+  const submit = (e: React.SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault()
+    const problem = validate(values)
+    setLocalError(problem)
+    if (!problem) onSubmit({ ...values, url: values.url.trim() })
+  }
+
+  return (
+    <form onSubmit={submit} className="space-y-4">
+      <div>
+        <label htmlFor="bm-url" className={label}>
+          URL
+        </label>
+        <input
+          id="bm-url"
+          className={input}
+          type="url"
+          required
+          placeholder="https://example.com/"
+          value={values.url}
+          onChange={(e) => set('url', e.target.value)}
+        />
+      </div>
+      <div>
+        <label htmlFor="bm-title" className={label}>
+          标题
+        </label>
+        <input
+          id="bm-title"
+          className={input}
+          maxLength={500}
+          placeholder="留空时，抓取快照后用页面标题补全"
+          value={values.title}
+          onChange={(e) => set('title', e.target.value)}
+        />
+      </div>
+      <div>
+        <label htmlFor="bm-desc" className={label}>
+          描述
+        </label>
+        <textarea
+          id="bm-desc"
+          className={input}
+          rows={3}
+          maxLength={5000}
+          placeholder="留空时，抓取快照后用页面描述补全"
+          value={values.description}
+          onChange={(e) => set('description', e.target.value)}
+        />
+      </div>
+      <div>
+        <label htmlFor="bm-tags" className={label}>
+          标签
+        </label>
+        <TagInput id="bm-tags" value={values.tags} onChange={(t) => set('tags', t)} />
+      </div>
+      <div>
+        <label htmlFor="bm-interval" className={label}>
+          自动更新间隔
+        </label>
+        <IntervalSelect
+          id="bm-interval"
+          value={values.snapshot_interval_minutes}
+          onChange={(v) => set('snapshot_interval_minutes', v)}
+        />
+      </div>
+      {localError && (
+        <div role="alert" className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">
+          {localError}
+        </div>
+      )}
+      <ErrorNotice error={error} />
+      <div className="flex items-center gap-3">
+        <button type="submit" className={btnPrimary} disabled={pending}>
+          {pending ? '保存中…' : submitLabel}
+        </button>
+        {children}
+      </div>
+    </form>
+  )
+}

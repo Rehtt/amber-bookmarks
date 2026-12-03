@@ -22,8 +22,8 @@ test: ensure-dist
 	go test ./...
 	cd web && pnpm typecheck && pnpm test
 
-test-chrome: ensure-dist
-	BOOKMARK_TEST_CHROME=1 go test ./internal/snapshot/...
+test-chrome: build
+	BOOKMARK_TEST_CHROME=1 go test -count=1 ./internal/snapshot/... ./cmd/bookmark
 
 lint: ensure-dist
 	@out="$$(gofmt -l cmd internal web/embed.go)"; \

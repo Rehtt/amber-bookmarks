@@ -24,6 +24,7 @@ type Config struct {
 	DataDir             string
 	TrustProxy          bool   // 为真时认 X-Forwarded-Proto 来判断是否 HTTPS
 	CookieSecure        string // auto / true / false
+	Dev                 bool   // 开发模式：最小快照间隔放宽到 1 分钟，调度每 10 秒检查一次
 }
 
 // Parse 解析 serve 子命令的参数。getenv 通常是 os.Getenv，测试时可以替换。
@@ -41,6 +42,7 @@ func Parse(args []string, getenv func(string) string, output io.Writer) (Config,
 	fs.IntVar(&c.SnapshotConcurrency, "snapshot-concurrency", 2, "并发快照任务数")
 	fs.StringVar(&c.UserAgent, "user-agent", "", "抓取浏览器的 User-Agent")
 	fs.StringVar(&c.AllowedHosts, "allowed-hosts", getenv("BOOKMARK_ALLOWED_HOSTS"), "允许抓取的主机名或 CIDR，以逗号分隔")
+	fs.BoolVar(&c.Dev, "dev", false, "开发模式：最小快照间隔放宽到 1 分钟，调度每 10 秒检查一次。不要在生产环境使用")
 	fs.BoolVar(&c.AllowPrivateNetwork, "allow-private-network", false, "允许抓取私有网络（环境变量 BOOKMARK_ALLOW_PRIVATE_NETWORK）")
 	if err := parse(fs, args, output); err != nil {
 		return Config{}, err

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -16,7 +17,6 @@ const (
 	maxDescriptionChars = 5000
 	maxQueryChars       = 200
 
-	minIntervalMinutes = 60
 	maxIntervalMinutes = 525600 // 365 天
 )
 
@@ -46,12 +46,13 @@ func toBookmarkJSON(b store.Bookmark) bookmarkJSON {
 	}
 }
 
-func validateInterval(v *int64) error {
+// validateInterval 检查自动快照间隔：nil（继承全局）和 0（关闭）合法，其他值必须在下限和 365 天之间。
+func (s *server) validateInterval(v *int64) error {
 	if v == nil || *v == 0 {
 		return nil
 	}
-	if *v < minIntervalMinutes || *v > maxIntervalMinutes {
-		return &store.ValidationError{Msg: "自动快照间隔必须为 0（关闭）或 60 到 525600 分钟"}
+	if *v < s.minIntervalMinutes || *v > maxIntervalMinutes {
+		return &store.ValidationError{Msg: fmt.Sprintf("自动快照间隔必须为 0（关闭）或 %d 到 %d 分钟", s.minIntervalMinutes, maxIntervalMinutes)}
 	}
 	return nil
 }
@@ -93,7 +94,7 @@ func (s *server) handleCreateBookmark(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	if err := validateInterval(req.SnapshotIntervalMinutes); err != nil {
+	if err := s.validateInterval(req.SnapshotIntervalMinutes); err != nil {
 		s.writeStoreError(w, r, err)
 		return
 	}
@@ -179,7 +180,7 @@ func (s *server) handleUpdateBookmark(w http.ResponseWriter, r *http.Request) {
 		}
 		u.Description = &d
 	}
-	if err := validateInterval(u.Interval); err != nil {
+	if err := s.validateInterval(u.Interval); err != nil {
 		s.writeStoreError(w, r, err)
 		return
 	}

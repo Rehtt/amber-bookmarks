@@ -134,14 +134,22 @@ func serve(cfg config.Config) error {
 	if err != nil {
 		return err
 	}
-	runner := jobs.New(jobs.Options{Store: st, Files: files, Capturer: capturer, Concurrency: cfg.SnapshotConcurrency})
+	runnerOpts := jobs.Options{Store: st, Files: files, Capturer: capturer, Concurrency: cfg.SnapshotConcurrency}
+	minInterval := int64(jobs.DefaultMinIntervalMinutes)
+	if cfg.Dev {
+		slog.Warn("开发模式：最小快照间隔为 1 分钟，调度每 10 秒检查一次，不要用于生产环境")
+		runnerOpts.Schedule = 10 * time.Second
+		runnerOpts.MinIntervalMinutes = 1
+		minInterval = 1
+	}
+	runner := jobs.New(runnerOpts)
 	if err = runner.Start(ctx); err != nil {
 		return err
 	}
 	defer runner.Stop(context.Background())
 
 	srv := &http.Server{
-		Handler:           httpapi.New(httpapi.Deps{Store: st, Auth: authSvc, Runner: runner, Files: files}, web.FS()),
+		Handler:           httpapi.New(httpapi.Deps{Store: st, Auth: authSvc, Runner: runner, Files: files, MinIntervalMinutes: minInterval}, web.FS()),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

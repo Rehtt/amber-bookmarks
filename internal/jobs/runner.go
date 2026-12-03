@@ -15,9 +15,13 @@ import (
 )
 
 const (
-	pollInterval  = 5 * time.Second
-	purgeInterval = 24 * time.Hour
-	purgeAfter    = 7 * 24 * time.Hour
+	pollInterval     = 5 * time.Second
+	scheduleInterval = time.Minute
+	scheduleBatch    = 20 // 每轮最多入队的到期书签数
+	// DefaultMinIntervalMinutes 是自动更新间隔的下限。
+	DefaultMinIntervalMinutes = 60
+	purgeInterval             = 24 * time.Hour
+	purgeAfter                = 7 * 24 * time.Hour
 )
 
 // retryBackoff 是第 N 次失败后的等待时间：1 分钟、5 分钟、30 分钟。
@@ -47,6 +51,10 @@ type Options struct {
 	Clock       Clock // 默认真实时钟
 	// Poll 是兜底轮询间隔，默认 5 秒。测试里缩短。
 	Poll time.Duration
+	// Schedule 是检查到期书签的间隔，默认 1 分钟。开发模式和测试里缩短。
+	Schedule time.Duration
+	// MinIntervalMinutes 是自动更新间隔的下限（分钟），默认 60。
+	MinIntervalMinutes int64
 }
 
 // Runner 持有 worker 池。
@@ -57,6 +65,8 @@ type Runner struct {
 	clock    Clock
 	workers  int
 	poll     time.Duration
+	schedule time.Duration
+	minMins  int64
 
 	wake chan struct{}
 
@@ -69,6 +79,10 @@ type Runner struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 	wg     sync.WaitGroup
+
+	// settingBroken 记录全局间隔当前是否读取失败，只在 scheduleLoop 这一个 goroutine 里读写。
+	// 用来只在状态变化时记日志，否则损坏期间每个 tick 都会刷一条错误。
+	settingBroken bool
 }
 
 type runningJob struct {
@@ -82,6 +96,7 @@ func New(o Options) *Runner {
 	r := &Runner{
 		st: o.Store, capturer: o.Capturer, files: o.Files,
 		clock: o.Clock, workers: o.Concurrency, poll: o.Poll,
+		schedule: o.Schedule, minMins: o.MinIntervalMinutes,
 		wake:    make(chan struct{}, 1),
 		running: map[int64]*runningJob{},
 	}
@@ -94,18 +109,24 @@ func New(o Options) *Runner {
 	if r.poll <= 0 {
 		r.poll = pollInterval
 	}
+	if r.schedule <= 0 {
+		r.schedule = scheduleInterval
+	}
+	if r.minMins <= 0 {
+		r.minMins = DefaultMinIntervalMinutes
+	}
 	return r
 }
 
 // Start 恢复上次遗留的任务并启动 worker。只能调用一次。
 func (r *Runner) Start(ctx context.Context) error {
+	// 整个 Start 持有 r.mu：并发的第二次调用会等到这次结束，再看到 started。
+	// started 在所有可能失败的步骤之后才置位，Start 失败时 Runner 保持未启动，可以重试。
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.started {
-		r.mu.Unlock()
 		return errors.New("jobs: Runner 已经启动")
 	}
-	r.started = true
-	r.mu.Unlock()
 
 	dirs, err := r.st.SnapshotDirs(ctx)
 	if err != nil {
@@ -125,6 +146,7 @@ func (r *Runner) Start(ctx context.Context) error {
 		slog.Info("已恢复未完成的任务", "requeued", requeued, "failed", failed)
 	}
 
+	r.started = true
 	r.ctx, r.cancel = context.WithCancelCause(context.Background())
 	for range r.workers {
 		r.wg.Add(1)
@@ -132,6 +154,8 @@ func (r *Runner) Start(ctx context.Context) error {
 	}
 	r.wg.Add(1)
 	go r.purgeLoop()
+	r.wg.Add(1)
+	go r.scheduleLoop()
 	return nil
 }
 
@@ -263,6 +287,68 @@ func (r *Runner) purgeLoop() {
 		case <-t.C:
 			purge()
 		}
+	}
+}
+
+// scheduleLoop 定期把到期的书签入队。启动时先检查一次，补上停机期间错过的更新。
+func (r *Runner) scheduleLoop() {
+	defer r.wg.Done()
+	r.scheduleOnce()
+	t := time.NewTicker(r.schedule)
+	defer t.Stop()
+	for {
+		select {
+		case <-r.ctx.Done():
+			return
+		case <-t.C:
+			r.scheduleOnce()
+		}
+	}
+}
+
+// scheduleOnce 查询到期的书签并以 auto 触发入队。已有活跃任务的书签由查询排除，
+// 入队本身也是 INSERT OR IGNORE，与手动触发并发时不会产生第二个任务。
+func (r *Runner) scheduleOnce() {
+	global, err := r.st.SnapshotIntervalMinutes(r.ctx)
+	if err != nil {
+		if r.ctx.Err() == nil && !r.settingBroken {
+			slog.Error("读取全局快照间隔失败，自动更新暂停，直到它被修复", "error", err)
+		}
+		r.settingBroken = r.ctx.Err() == nil
+		return
+	}
+	if r.settingBroken {
+		r.settingBroken = false
+		slog.Info("全局快照间隔已恢复，自动更新继续")
+	}
+	ids, err := r.st.DueBookmarks(r.ctx, global, r.minMins, scheduleBatch)
+	if err != nil {
+		if r.ctx.Err() == nil {
+			slog.Error("查询到期书签失败", "error", err)
+		}
+		return
+	}
+	queued := 0
+	for _, id := range ids {
+		ok, err := r.st.EnqueueAuto(r.ctx, store.JobKindSnapshot, id, nil, store.TriggerAuto)
+		if errors.Is(err, store.ErrNotFound) {
+			// 查到期之后、入队之前书签被删了，没有什么要做的。
+			slog.Debug("到期的书签已被删除，跳过", "bookmark", id)
+			continue
+		}
+		if err != nil {
+			if r.ctx.Err() == nil {
+				slog.Error("自动入队失败", "bookmark", id, "error", err)
+			}
+			continue
+		}
+		if ok {
+			queued++
+		}
+	}
+	if queued > 0 {
+		slog.Info("已安排自动更新", "count", queued)
+		r.Wake()
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -55,7 +56,10 @@ func (c *testClock) Advance(d time.Duration) {
 	c.t = c.t.Add(d)
 }
 
-func newEnv(t *testing.T) *testEnv {
+func newEnv(t *testing.T) *testEnv { return newEnvWith(t, Deps{}) }
+
+// newEnvWith 用 extra 里的字段补充默认依赖（Store、Auth、Files、Runner 由它自己创建）。
+func newEnvWith(t *testing.T, extra Deps) *testEnv {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "data"))
 	if err != nil {
@@ -76,7 +80,7 @@ func newEnv(t *testing.T) *testEnv {
 		t.Fatal(err)
 	}
 	runner := jobs.New(jobs.Options{Store: st, Files: files})
-	srv := httptest.NewServer(New(Deps{Store: st, Auth: a, Files: files, Runner: runner}, ui))
+	srv := httptest.NewServer(New(Deps{Store: st, Auth: a, Files: files, Runner: runner, MinIntervalMinutes: extra.MinIntervalMinutes}, ui))
 	t.Cleanup(srv.Close)
 	return &testEnv{t: t, srv: srv, auth: a, store: st, clock: clk, files: files}
 }
@@ -848,4 +852,202 @@ func TestArchiveErrorResponsesHaveSecurityHeaders(t *testing.T) {
 	}
 	check("未登录", e.newClient().get("/archive/999/page.html"), 401)
 	check("快照不存在", e.loggedIn().get("/archive/999/page.html"), 404)
+}
+
+func TestSettingsAPI(t *testing.T) {
+	e := newEnv(t)
+	c := e.loggedIn()
+
+	mustStatus(t, e.newClient().get("/api/settings"), 401)
+	mustStatus(t, e.newClient().do("PUT", "/api/settings", map[string]any{"snapshot_interval_minutes": 60}, nil), 401)
+
+	var got settingsJSON
+	r := c.get("/api/settings")
+	mustStatus(t, r, 200)
+	r.json(&got)
+	if got.SnapshotIntervalMinutes != 10080 || got.MinIntervalMinutes != 60 || got.MaxIntervalMinutes != 525600 {
+		t.Fatalf("默认设置 = %+v", got)
+	}
+
+	for _, v := range []int64{0, 60, 1440, 525600} {
+		r = c.do("PUT", "/api/settings", map[string]any{"snapshot_interval_minutes": v}, nil)
+		mustStatus(t, r, 200)
+		r.json(&got)
+		if got.SnapshotIntervalMinutes != v {
+			t.Errorf("PUT %d 后返回 %d", v, got.SnapshotIntervalMinutes)
+		}
+	}
+	mustStatus(t, c.get("/api/settings"), 200)
+
+	for name, body := range map[string]any{
+		"低于下限": map[string]any{"snapshot_interval_minutes": 59},
+		"负数":   map[string]any{"snapshot_interval_minutes": -1},
+		"超过一年": map[string]any{"snapshot_interval_minutes": 525601},
+		"null": map[string]any{"snapshot_interval_minutes": nil},
+		"缺字段":  map[string]any{},
+		"未知字段": map[string]any{"snapshot_interval_minutes": 60, "nope": 1},
+		"类型错误": map[string]any{"snapshot_interval_minutes": "60"},
+	} {
+		if r := c.do("PUT", "/api/settings", body, nil); r.StatusCode != 400 {
+			t.Errorf("%s: status = %d, body = %s", name, r.StatusCode, r.body)
+		}
+	}
+	// 被拒绝的请求不改变已保存的值。
+	r = c.get("/api/settings")
+	r.json(&got)
+	if got.SnapshotIntervalMinutes != 525600 {
+		t.Errorf("非法请求不应修改设置: %+v", got)
+	}
+}
+
+// 库里的全局间隔损坏时，GET 仍然返回 200 和默认值，并带 invalid_stored_value，保存一次后恢复。
+func TestSettingsAPIInvalidStoredValue(t *testing.T) {
+	e := newEnv(t)
+	c := e.loggedIn()
+	if err := e.store.SetSetting(t.Context(), "snapshot_interval_minutes", "oops"); err != nil {
+		t.Fatal(err)
+	}
+	var got settingsJSON
+	r := c.get("/api/settings")
+	mustStatus(t, r, 200)
+	r.json(&got)
+	if !got.InvalidStoredValue || got.SnapshotIntervalMinutes != 10080 {
+		t.Fatalf("损坏时 = %+v", got)
+	}
+	r = c.do("PUT", "/api/settings", map[string]any{"snapshot_interval_minutes": 1440}, nil)
+	mustStatus(t, r, 200)
+	got = settingsJSON{}
+	r.json(&got)
+	if got.InvalidStoredValue || got.SnapshotIntervalMinutes != 1440 {
+		t.Fatalf("保存后 = %+v", got)
+	}
+	if r = c.get("/api/settings"); bytes.Contains(r.body, []byte("invalid_stored_value")) {
+		t.Errorf("恢复后不应再带该字段: %s", r.body)
+	}
+}
+
+func TestJobsAPI(t *testing.T) {
+	e := newEnv(t)
+	c := e.loggedIn()
+	a := c.createBookmark(map[string]any{"url": "https://a.example/"})
+	b := c.createBookmark(map[string]any{"url": "https://b.example/", "snapshot_now": false})
+	ctx := t.Context()
+
+	mustStatus(t, e.newClient().get("/api/jobs"), 401)
+	mustStatus(t, e.newClient().postJSON("/api/jobs/1/retry", nil), 401)
+
+	type jobsResp struct {
+		Items []struct {
+			store.Job
+			BookmarkTitle string `json:"bookmark_title"`
+			BookmarkURL   string `json:"bookmark_url"`
+		} `json:"items"`
+	}
+	list := func(query string) jobsResp {
+		t.Helper()
+		r := c.get("/api/jobs" + query)
+		mustStatus(t, r, 200)
+		var out jobsResp
+		r.json(&out)
+		return out
+	}
+
+	all := list("")
+	if len(all.Items) != 1 || all.Items[0].BookmarkID != a.ID || all.Items[0].BookmarkURL != "https://a.example/" || all.Items[0].Trigger != store.TriggerCreate {
+		t.Fatalf("全部任务 = %+v", all)
+	}
+	if got := list("?bookmark_id=" + strconv.FormatInt(b.ID, 10)); len(got.Items) != 0 {
+		t.Errorf("没有任务的书签应返回空列表: %+v", got)
+	}
+	if r := c.get("/api/jobs?status=done"); !bytes.Contains(r.body, []byte(`"items":[]`)) {
+		t.Errorf("空列表应序列化为 []: %s", r.body)
+	}
+	for _, q := range []string{"?status=bogus", "?bookmark_id=abc", "?bookmark_id=0", "?limit=0", "?limit=201", "?limit=x"} {
+		if r := c.get("/api/jobs" + q); r.StatusCode != 400 {
+			t.Errorf("%s: status = %d", q, r.StatusCode)
+		}
+	}
+
+	// retry：404、409（queued 的任务不能重试）、202（失败的任务）、再次重试返回同一个活跃任务。
+	mustStatus(t, c.postJSON("/api/jobs/9999/retry", nil), 404)
+	mustStatus(t, c.postJSON("/api/jobs/abc/retry", nil), 404)
+	r := c.postJSON(fmt.Sprintf("/api/jobs/%d/retry", all.Items[0].ID), nil)
+	mustStatus(t, r, 409)
+	if r.errCode() != "job_not_failed" {
+		t.Errorf("错误码 = %s", r.errCode())
+	}
+
+	j, err := e.store.ClaimJob(ctx, store.JobKindSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store.FailJob(ctx, j.ID, "boom"); err != nil {
+		t.Fatal(err)
+	}
+	if got := list("?status=failed"); len(got.Items) != 1 || got.Items[0].ID != j.ID {
+		t.Fatalf("failed = %+v", got)
+	}
+	r = c.postJSON(fmt.Sprintf("/api/jobs/%d/retry", j.ID), nil)
+	mustStatus(t, r, 202)
+	var first store.Job
+	r.json(&first)
+	if first.ID == j.ID || first.Status != store.JobQueued || first.BookmarkID != a.ID {
+		t.Fatalf("重试 = %+v", first)
+	}
+	r = c.postJSON(fmt.Sprintf("/api/jobs/%d/retry", j.ID), nil)
+	mustStatus(t, r, 202)
+	var second store.Job
+	r.json(&second)
+	if second.ID != first.ID {
+		t.Errorf("已有活跃任务时应返回它: %d != %d", second.ID, first.ID)
+	}
+}
+
+// 间隔下限由部署参数决定：开发模式放宽到 1 分钟。
+func TestMinIntervalFollowsDeps(t *testing.T) {
+	e := newEnvWith(t, Deps{MinIntervalMinutes: 1})
+	c := e.loggedIn()
+	var got settingsJSON
+	r := c.get("/api/settings")
+	r.json(&got)
+	if got.MinIntervalMinutes != 1 {
+		t.Fatalf("settings = %+v", got)
+	}
+	mustStatus(t, c.do("PUT", "/api/settings", map[string]any{"snapshot_interval_minutes": 1}, nil), 200)
+	c.createBookmark(map[string]any{"url": "https://dev.example/", "snapshot_interval_minutes": 1})
+	mustStatus(t, c.postJSON("/api/bookmarks", map[string]any{"url": "https://dev2.example/", "snapshot_interval_minutes": 0}), 201)
+}
+
+// truncated：恰好等于 limit 时为 false，多于 limit 时为 true 且只返回 limit 条。
+func TestJobsAPITruncated(t *testing.T) {
+	e := newEnv(t)
+	c := e.loggedIn()
+	c.createBookmark(map[string]any{"url": "https://a.example/"})
+	c.createBookmark(map[string]any{"url": "https://b.example/"})
+
+	get := func(query string) (items int, truncated bool) {
+		t.Helper()
+		r := c.get("/api/jobs" + query)
+		mustStatus(t, r, 200)
+		var out struct {
+			Items     []store.Job `json:"items"`
+			Truncated bool        `json:"truncated"`
+		}
+		r.json(&out)
+		return len(out.Items), out.Truncated
+	}
+	for _, tc := range []struct {
+		query     string
+		items     int
+		truncated bool
+	}{
+		{"?limit=2", 2, false},
+		{"?limit=1", 1, true},
+		{"?limit=3", 2, false},
+		{"", 2, false},
+	} {
+		if items, truncated := get(tc.query); items != tc.items || truncated != tc.truncated {
+			t.Errorf("%q: items=%d truncated=%v，期望 %d %v", tc.query, items, truncated, tc.items, tc.truncated)
+		}
+	}
 }

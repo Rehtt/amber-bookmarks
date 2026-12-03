@@ -4,12 +4,19 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"strconv"
 )
 
 const (
 	keyAdminUsername     = "admin_username"
 	keyAdminPasswordHash = "admin_password_hash"
+
+	keySnapshotInterval = "snapshot_interval_minutes"
 )
+
+// DefaultSnapshotIntervalMinutes 是全局默认快照间隔：7 天。
+const DefaultSnapshotIntervalMinutes int64 = 10080
 
 // ErrAlreadySetup 表示管理员已经设置过，不能再通过 setup 流程覆盖。
 var ErrAlreadySetup = errors.New("store: 管理员已设置")
@@ -101,4 +108,50 @@ func (s *Store) SetAdminCredentials(ctx context.Context, username, passwordHash,
 		return err
 	}
 	return tx.Commit()
+}
+
+// SnapshotIntervalMinutes 返回全局默认快照间隔（分钟），0 表示关闭自动更新。没有设置过时返回默认的 7 天。
+// 库里的值无法解析时返回错误，不静默回退到默认值，否则损坏的设置会被悄悄掩盖。
+func (s *Store) SnapshotIntervalMinutes(ctx context.Context) (int64, error) {
+	n, parseErr, err := s.readSnapshotInterval(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if parseErr != nil {
+		return 0, parseErr
+	}
+	return n, nil
+}
+
+// readSnapshotInterval 只读一次库，把“读库失败”和“值损坏”分开返回：
+// err 是读库本身的错误；parseErr 是值无法解析（此时 n 为默认值）。没设置过时 n 为默认值，两个错误都为 nil。
+// 只读一次，避免两次读之间状态变化，把有效的值误报成损坏。
+func (s *Store) readSnapshotInterval(ctx context.Context) (n int64, parseErr, err error) {
+	v, ok, err := s.GetSetting(ctx, keySnapshotInterval)
+	if err != nil {
+		return 0, nil, err
+	}
+	if !ok {
+		return DefaultSnapshotIntervalMinutes, nil, nil
+	}
+	n, perr := strconv.ParseInt(v, 10, 64)
+	if perr != nil || n < 0 {
+		return DefaultSnapshotIntervalMinutes, fmt.Errorf("store: 设置 %s 的值 %q 无效", keySnapshotInterval, v), nil
+	}
+	return n, nil, nil
+}
+
+// SnapshotIntervalSetting 与 SnapshotIntervalMinutes 读同一个设置，区别是库里的值损坏时不报错：
+// 返回默认值和 invalid=true，让设置页能展示并覆盖它。调度器不用这个方法，损坏时它仍然报错并暂停。
+func (s *Store) SnapshotIntervalSetting(ctx context.Context) (minutes int64, invalid bool, err error) {
+	n, parseErr, err := s.readSnapshotInterval(ctx)
+	if err != nil {
+		return 0, false, err // 读库本身失败，不是值损坏
+	}
+	return n, parseErr != nil, nil
+}
+
+// SetSnapshotIntervalMinutes 保存全局默认快照间隔。取值范围由调用方校验。
+func (s *Store) SetSnapshotIntervalMinutes(ctx context.Context, minutes int64) error {
+	return s.SetSetting(ctx, keySnapshotInterval, strconv.FormatInt(minutes, 10))
 }

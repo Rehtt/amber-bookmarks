@@ -606,3 +606,140 @@ func TestDeleteBookmarkGivesUpWhenContextEnds(t *testing.T) {
 	}
 	close(e.cap.stubborn)
 }
+
+// withSchedule 缩短调度检查间隔，必须在 start 之前调用。
+func (e *env) withSchedule(d time.Duration) {
+	e.t.Helper()
+	e.r = New(Options{Store: e.st, Capturer: e.cap, Files: e.files, Concurrency: 1, Clock: e.clk, Poll: 20 * time.Millisecond, Schedule: d})
+}
+
+// waitJobCount 等书签的任务数量达到 n，且全部已结束。
+func (e *env) waitJobCount(bookmarkID int64, n int) []store.JobListItem {
+	e.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		jobs, err := e.st.ListJobs(context.Background(), store.JobFilter{BookmarkID: bookmarkID})
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		finished := 0
+		for _, j := range jobs {
+			if j.Status == store.JobDone || j.Status == store.JobFailed {
+				finished++
+			}
+		}
+		if len(jobs) == n && finished == n {
+			return jobs
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	jobs, _ := e.st.ListJobs(context.Background(), store.JobFilter{BookmarkID: bookmarkID})
+	e.t.Fatalf("书签 %d 的任务没有达到 %d 个并全部结束: %+v", bookmarkID, n, jobs)
+	return nil
+}
+
+func intervalOf(v int64) *int64 { return &v }
+
+// 到期的书签被自动抓取；内容没变时不产生新版本，结果是 unchanged。
+func TestSchedulerCapturesDueBookmarkAndDedups(t *testing.T) {
+	e := newEnv(t, page("stable"))
+	e.withSchedule(20 * time.Millisecond)
+	e.start()
+	b, err := e.st.CreateBookmark(context.Background(), store.NewBookmark{URL: "https://a.example/", SnapshotIntervalMinutes: intervalOf(120)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	if jobs, _ := e.st.ListJobs(context.Background(), store.JobFilter{BookmarkID: b.ID}); len(jobs) != 0 {
+		t.Fatalf("没到期不应入队: %+v", jobs)
+	}
+
+	e.clk.Advance(2*time.Hour + time.Minute)
+	jobs := e.waitJobCount(b.ID, 1)
+	if jobs[0].Trigger != store.TriggerAuto || jobs[0].Result == nil || *jobs[0].Result != store.ResultCreated {
+		t.Fatalf("第一次自动抓取 = %+v", jobs[0])
+	}
+
+	// last_checked_at 已更新，间隔内不会再抓；再过一个间隔后抓第二次，正文相同。
+	time.Sleep(100 * time.Millisecond)
+	if got, _ := e.st.ListJobs(context.Background(), store.JobFilter{BookmarkID: b.ID}); len(got) != 1 {
+		t.Fatalf("间隔内不应再次入队: %+v", got)
+	}
+	e.clk.Advance(2*time.Hour + time.Minute)
+	jobs = e.waitJobCount(b.ID, 2)
+	if jobs[0].Result == nil || *jobs[0].Result != store.ResultUnchanged || jobs[0].Trigger != store.TriggerAuto {
+		t.Fatalf("第二次应为 unchanged: %+v", jobs[0])
+	}
+	if list, _ := e.st.ListSnapshots(context.Background(), b.ID); len(list) != 1 {
+		t.Errorf("内容未变化不应产生新版本: %d 个", len(list))
+	}
+}
+
+// 书签间隔为 0 或全局关闭（且书签继承）时不抓取；书签自己的覆盖不受全局关闭影响。
+func TestSchedulerRespectsOffAndInherit(t *testing.T) {
+	e := newEnv(t, page("x"))
+	e.withSchedule(20 * time.Millisecond)
+	if err := e.st.SetSnapshotIntervalMinutes(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+	e.start()
+	inherit := e.bookmark("https://inherit.example/")
+	off, _ := e.st.CreateBookmark(context.Background(), store.NewBookmark{URL: "https://off.example/", SnapshotIntervalMinutes: intervalOf(0)})
+	override, _ := e.st.CreateBookmark(context.Background(), store.NewBookmark{URL: "https://override.example/", SnapshotIntervalMinutes: intervalOf(60)})
+
+	e.clk.Advance(30 * 24 * time.Hour)
+	e.waitJobCount(override.ID, 1)
+	time.Sleep(100 * time.Millisecond)
+	for _, b := range []*store.Bookmark{inherit, off} {
+		if jobs, _ := e.st.ListJobs(context.Background(), store.JobFilter{BookmarkID: b.ID}); len(jobs) != 0 {
+			t.Errorf("书签 %s 不应被自动抓取: %+v", b.URL, jobs)
+		}
+	}
+}
+
+// Start 失败（这里用已关闭的 store）时，Runner 保持未启动，换一个可用的 store 后能再次 Start，
+// 不会得到“已经启动”。
+func TestStartFailureAllowsRetry(t *testing.T) {
+	e := newEnv(t, page("x"))
+	e.st.Close()
+	err := e.r.Start(context.Background())
+	if err == nil {
+		t.Fatal("store 已关闭，Start 应该失败")
+	}
+	if strings.Contains(err.Error(), "已经启动") {
+		t.Fatalf("第一次 Start 不该报已经启动: %v", err)
+	}
+	if err = e.r.Start(context.Background()); err == nil || strings.Contains(err.Error(), "已经启动") {
+		t.Fatalf("失败后再次 Start 应该重新尝试而不是报已经启动: %v", err)
+	}
+	// Stop 在未启动时是空操作，不会因为 r.cancel 为 nil 而 panic。
+	if err := e.r.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 全局间隔损坏时调度暂停、不入队；修好后到期的书签恢复入队。
+func TestSchedulerPausesWhileGlobalIntervalCorruptThenResumes(t *testing.T) {
+	e := newEnv(t, page("x"))
+	e.withSchedule(20 * time.Millisecond)
+	e.start()
+	b := e.bookmark("https://a.example/")
+	if err := e.st.SetSetting(context.Background(), "snapshot_interval_minutes", "oops"); err != nil {
+		t.Fatal(err)
+	}
+
+	e.clk.Advance(30 * 24 * time.Hour)
+	time.Sleep(150 * time.Millisecond) // 多个 tick
+	if jobs, _ := e.st.ListJobs(context.Background(), store.JobFilter{BookmarkID: b.ID}); len(jobs) != 0 {
+		t.Fatalf("设置损坏时不应入队: %+v", jobs)
+	}
+
+	if err := e.st.SetSnapshotIntervalMinutes(context.Background(), 1440); err != nil {
+		t.Fatal(err)
+	}
+	jobs := e.waitJobCount(b.ID, 1)
+	if jobs[0].Trigger != store.TriggerAuto {
+		t.Errorf("修好后应恢复自动抓取: %+v", jobs[0])
+	}
+}

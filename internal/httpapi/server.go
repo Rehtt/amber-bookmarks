@@ -20,6 +20,8 @@ type Deps struct {
 	Runner *jobs.Runner
 	Store  *store.Store
 	Auth   *auth.Service
+	// MinIntervalMinutes 是自动更新间隔的下限（分钟），0 表示默认的 60。开发模式下为 1。
+	MinIntervalMinutes int64
 }
 
 const appCSP = "default-src 'self'; img-src 'self' data:; frame-src 'self'; " +
@@ -30,11 +32,16 @@ type server struct {
 	runner *jobs.Runner
 	store  *store.Store
 	auth   *auth.Service
+
+	minIntervalMinutes int64
 }
 
 // New 返回完整的 HTTP handler。ui 是前端构建产物的根文件系统。
 func New(deps Deps, ui fs.FS) http.Handler {
-	s := &server{store: deps.Store, auth: deps.Auth, files: deps.Files, runner: deps.Runner}
+	s := &server{store: deps.Store, auth: deps.Auth, files: deps.Files, runner: deps.Runner, minIntervalMinutes: deps.MinIntervalMinutes}
+	if s.minIntervalMinutes <= 0 {
+		s.minIntervalMinutes = jobs.DefaultMinIntervalMinutes
+	}
 
 	// 安全头按路由挂载，不按请求路径的前缀豁免。
 	// 按前缀判断不可靠：r.URL.Path 是解码后的路径，而 ServeMux 按转义路径路由，
@@ -70,6 +77,11 @@ func New(deps Deps, ui fs.FS) http.Handler {
 	for _, name := range []string{snapshot.FilePage, snapshot.FileMHTML, snapshot.FileScreenshot, snapshot.FileThumb} {
 		mux.Handle("GET /archive/{id}/"+name, archiveHeaders(noStore(s.requireAuth(func(w http.ResponseWriter, r *http.Request) { s.serveArchive(w, r, name) }))))
 	}
+
+	mux.Handle("GET /api/jobs", authed(s.handleListJobs))
+	mux.Handle("POST /api/jobs/{id}/retry", authed(s.handleRetryJob))
+	mux.Handle("GET /api/settings", authed(s.handleGetSettings))
+	mux.Handle("PUT /api/settings", authed(s.handlePutSettings))
 
 	mux.Handle("GET /api/tags", authed(s.handleListTags))
 	mux.Handle("PATCH /api/tags/{id}", authed(s.handleRenameTag))

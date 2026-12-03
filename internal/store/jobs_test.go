@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -351,5 +352,204 @@ func TestRecoveryResetsLastAttemptAfterURLEdit(t *testing.T) {
 	next, err := s.GetJob(t.Context(), j.ID)
 	if err != nil || next.Status != JobQueued || next.Attempts != 0 || next.RunAt != clk.Now().Unix() || next.LastError != nil {
 		t.Fatalf("next attempt: %+v %v", next, err)
+	}
+}
+
+func intervalPtr(v int64) *int64 { return &v }
+
+func TestDueBookmarksIntervalStates(t *testing.T) {
+	s, clk := newClockStore(t)
+	const global = int64(1440) // 1 天
+	inherit := newBookmark(t, s, "https://inherit.example/")
+	override := mustCreate(t, s, NewBookmark{URL: "https://override.example/", SnapshotIntervalMinutes: intervalPtr(120)})
+	off := mustCreate(t, s, NewBookmark{URL: "https://off.example/", SnapshotIntervalMinutes: intervalPtr(0)})
+
+	due := func() []int64 {
+		t.Helper()
+		ids, err := s.DueBookmarks(ctx, global, 60, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+	if got := due(); len(got) != 0 {
+		t.Fatalf("刚创建时都没到期: %v", got)
+	}
+	clk.Advance(2*time.Hour + time.Minute)
+	if got := due(); len(got) != 1 || got[0] != override.ID {
+		t.Fatalf("2 小时后只有覆盖 2 小时的到期: %v", got)
+	}
+	clk.Advance(22 * time.Hour)
+	got := due()
+	if len(got) != 2 || got[0] != override.ID || got[1] != inherit.ID {
+		t.Fatalf("1 天后继承的也到期，且按到期时间排序: %v", got)
+	}
+	for _, id := range got {
+		if id == off.ID {
+			t.Fatal("间隔为 0 的书签不应到期")
+		}
+	}
+	// 全局间隔为 0：继承的书签不再到期，覆盖的不受影响。
+	ids, err := s.DueBookmarks(ctx, 0, 60, 20)
+	if err != nil || len(ids) != 1 || ids[0] != override.ID {
+		t.Fatalf("全局关闭后 = %v, %v", ids, err)
+	}
+}
+
+func TestDueBookmarksUsesLastCheckedAtAndSkipsActiveJobs(t *testing.T) {
+	s, clk := newClockStore(t)
+	a := newBookmark(t, s, "https://a.example/")
+	b := newBookmark(t, s, "https://b.example/")
+	clk.Advance(25 * time.Hour)
+
+	// a 刚检查过，从 last_checked_at 重新计时。
+	if err := s.MarkFailed(ctx, a.ID, "x"); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := s.DueBookmarks(ctx, 1440, 60, 20)
+	if err != nil || len(ids) != 1 || ids[0] != b.ID {
+		t.Fatalf("= %v, %v", ids, err)
+	}
+	// b 已有排队任务时被排除。
+	if _, err := s.EnqueueAuto(ctx, JobKindSnapshot, b.ID, nil, TriggerAuto); err != nil {
+		t.Fatal(err)
+	}
+	if ids, _ = s.DueBookmarks(ctx, 1440, 60, 20); len(ids) != 0 {
+		t.Fatalf("有活跃任务的书签应被排除: %v", ids)
+	}
+}
+
+func TestDueBookmarksLimitAndMinInterval(t *testing.T) {
+	s, clk := newClockStore(t)
+	var order []int64
+	for i := range 5 {
+		b := mustCreate(t, s, NewBookmark{URL: fmt.Sprintf("https://%d.example/", i), SnapshotIntervalMinutes: intervalPtr(1)})
+		order = append(order, b.ID)
+		clk.Advance(time.Second)
+	}
+	// 下限 60 分钟：1 分钟的间隔按 60 分钟算，30 分钟后都没到期。
+	clk.Advance(30 * time.Minute)
+	if ids, _ := s.DueBookmarks(ctx, 1440, 60, 20); len(ids) != 0 {
+		t.Fatalf("下限生效时不应到期: %v", ids)
+	}
+	// 下限放宽到 1 分钟：全部到期，limit 生效，最早创建的在前。
+	ids, err := s.DueBookmarks(ctx, 1440, 1, 3)
+	if err != nil || len(ids) != 3 || ids[0] != order[0] || ids[2] != order[2] {
+		t.Fatalf("limit 3 = %v, %v，想要 %v 的前 3 个", ids, err, order)
+	}
+}
+
+func TestSnapshotIntervalSetting(t *testing.T) {
+	s, _ := newClockStore(t)
+	if v, err := s.SnapshotIntervalMinutes(ctx); err != nil || v != DefaultSnapshotIntervalMinutes {
+		t.Fatalf("默认值 = %d, %v", v, err)
+	}
+	if err := s.SetSnapshotIntervalMinutes(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := s.SnapshotIntervalMinutes(ctx); err != nil || v != 0 {
+		t.Fatalf("关闭后 = %d, %v", v, err)
+	}
+	if err := s.SetSetting(ctx, keySnapshotInterval, "oops"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SnapshotIntervalMinutes(ctx); err == nil {
+		t.Error("损坏的值应返回错误，不能静默回退到默认值")
+	}
+}
+
+func TestSnapshotIntervalSettingReportsInvalidValue(t *testing.T) {
+	s, _ := newClockStore(t)
+	v, invalid, err := s.SnapshotIntervalSetting(ctx)
+	if err != nil || invalid || v != DefaultSnapshotIntervalMinutes {
+		t.Fatalf("没设置过 = %d, %v, %v", v, invalid, err)
+	}
+	_ = s.SetSnapshotIntervalMinutes(ctx, 1440)
+	if v, invalid, err = s.SnapshotIntervalSetting(ctx); err != nil || invalid || v != 1440 {
+		t.Fatalf("正常值 = %d, %v, %v", v, invalid, err)
+	}
+	for _, bad := range []string{"oops", "-5", ""} {
+		_ = s.SetSetting(ctx, keySnapshotInterval, bad)
+		if v, invalid, err = s.SnapshotIntervalSetting(ctx); err != nil || !invalid || v != DefaultSnapshotIntervalMinutes {
+			t.Fatalf("损坏值 %q = %d, %v, %v", bad, v, invalid, err)
+		}
+		// 调度器用的方法仍然报错，不静默回退。
+		if _, err = s.SnapshotIntervalMinutes(ctx); err == nil {
+			t.Errorf("损坏值 %q: SnapshotIntervalMinutes 应返回错误", bad)
+		}
+	}
+}
+
+func TestEnqueueAutoMissingBookmark(t *testing.T) {
+	s, _ := newClockStore(t)
+	b := newBookmark(t, s, "https://a.example/")
+	if ok, err := s.EnqueueAuto(ctx, JobKindSnapshot, b.ID, nil, TriggerAuto); err != nil || !ok {
+		t.Fatalf("首次入队 = %v, %v", ok, err)
+	}
+	if ok, err := s.EnqueueAuto(ctx, JobKindSnapshot, b.ID, nil, TriggerAuto); err != nil || ok {
+		t.Fatalf("已有活跃任务应返回 false, nil: %v, %v", ok, err)
+	}
+	if err := s.DeleteBookmark(ctx, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.EnqueueAuto(ctx, JobKindSnapshot, b.ID, nil, TriggerAuto); ok || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("书签已删除应返回 ErrNotFound: %v, %v", ok, err)
+	}
+}
+
+func TestListJobsFilters(t *testing.T) {
+	s, clk := newClockStore(t)
+	a := newBookmark(t, s, "https://a.example/")
+	b := mustCreate(t, s, NewBookmark{URL: "https://b.example/", Title: "B 站"})
+	_, _ = s.EnqueueAuto(ctx, JobKindSnapshot, a.ID, nil, TriggerAuto)
+	j, _ := s.ClaimJob(ctx, JobKindSnapshot)
+	_ = s.FailJob(ctx, j.ID, "boom")
+	clk.Advance(time.Second)
+	_, _ = s.EnqueueAuto(ctx, JobKindSnapshot, b.ID, nil, TriggerAuto)
+
+	all, err := s.ListJobs(ctx, JobFilter{})
+	if err != nil || len(all) != 2 || all[0].BookmarkID != b.ID || all[0].BookmarkTitle != "B 站" || all[0].BookmarkURL != b.URL {
+		t.Fatalf("全部 = %+v, %v", all, err)
+	}
+	failed, _ := s.ListJobs(ctx, JobFilter{Status: JobFailed})
+	if len(failed) != 1 || failed[0].ID != j.ID || failed[0].LastError == nil || *failed[0].LastError != "boom" {
+		t.Fatalf("failed = %+v", failed)
+	}
+	byBookmark, _ := s.ListJobs(ctx, JobFilter{BookmarkID: b.ID})
+	if len(byBookmark) != 1 || byBookmark[0].Status != JobQueued {
+		t.Fatalf("byBookmark = %+v", byBookmark)
+	}
+	if limited, _ := s.ListJobs(ctx, JobFilter{Limit: 1}); len(limited) != 1 {
+		t.Fatalf("limit = %d", len(limited))
+	}
+	if none, err := s.ListJobs(ctx, JobFilter{Status: JobDone}); err != nil || none == nil || len(none) != 0 {
+		t.Fatalf("空结果应是非 nil 的空切片: %v, %v", none, err)
+	}
+}
+
+func TestRetryJob(t *testing.T) {
+	s, _ := newClockStore(t)
+	b := newBookmark(t, s, "https://a.example/")
+	_, _ = s.EnqueueAuto(ctx, JobKindSnapshot, b.ID, nil, TriggerAuto)
+	j, _ := s.ClaimJob(ctx, JobKindSnapshot)
+
+	if _, err := s.RetryJob(ctx, j.ID); !errors.Is(err, ErrJobNotFailed) {
+		t.Fatalf("running 的任务不能重试: %v", err)
+	}
+	if _, err := s.RetryJob(ctx, 999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("不存在的任务: %v", err)
+	}
+	_ = s.FailJob(ctx, j.ID, "boom")
+	n1, err := s.RetryJob(ctx, j.ID)
+	if err != nil || n1.ID == j.ID || n1.Status != JobQueued || n1.BookmarkID != b.ID {
+		t.Fatalf("重试 = %+v, %v", n1, err)
+	}
+	if old, _ := s.GetJob(ctx, j.ID); old.Status != JobFailed {
+		t.Errorf("失败任务本身不应被修改: %+v", old)
+	}
+	// 已有活跃任务时返回它，不再新建。
+	n2, err := s.RetryJob(ctx, j.ID)
+	if err != nil || n2.ID != n1.ID {
+		t.Fatalf("已有活跃任务时应返回它: %+v, %v", n2, err)
 	}
 }

@@ -46,6 +46,10 @@ func TestParse(t *testing.T) {
 			Config{Listen: DefaultListen, DataDir: DefaultDataDir, CookieSecure: "auto", SnapshotConcurrency: 2}, false,
 		},
 		{"环境变量不合法", nil, map[string]string{"BOOKMARK_ALLOW_PRIVATE_NETWORK": "yes"}, Config{}, true},
+		{
+			"开发模式", []string{"--dev"}, nil,
+			Config{Listen: DefaultListen, DataDir: DefaultDataDir, CookieSecure: "auto", SnapshotConcurrency: 2, Dev: true}, false,
+		},
 		{"cookie-secure 取值无效", []string{"--cookie-secure=maybe"}, nil, Config{}, true},
 		{"未知参数", []string{"--nope"}, nil, Config{}, true},
 		{"多余的位置参数", []string{"extra"}, nil, Config{}, true},

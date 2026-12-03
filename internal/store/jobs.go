@@ -24,6 +24,9 @@ const (
 	ResultUnchanged = "unchanged"
 )
 
+// ErrJobNotFailed 表示只有失败的任务才能重试。
+var ErrJobNotFailed = errors.New("store: 任务不是失败状态")
+
 // DefaultMaxAttempts 是 1 次执行加 3 次重试。
 const DefaultMaxAttempts = 4
 
@@ -70,17 +73,32 @@ func scanJob(r rowScanner) (Job, error) {
 }
 
 // EnqueueAuto 入队一个自动任务（定时器、新快照后的自动摘要）。同类活跃任务已存在时什么都不做，返回 queued=false。
+// 书签不存在（例如调度器查到期之后、入队之前被删除）时返回 ErrNotFound。
 func (s *Store) EnqueueAuto(ctx context.Context, kind string, bookmarkID int64, snapshotID *int64, trigger string) (queued bool, err error) {
 	now := s.unix()
+	// 用 INSERT ... SELECT：书签不存在时插入 0 行而不是触发外键错误。插入 0 行有两种可能（已有活跃任务，或书签没了），再查一次区分。
 	res, err := s.db.ExecContext(ctx, `
 		INSERT OR IGNORE INTO jobs(kind, bookmark_id, snapshot_id, trigger, status, max_attempts, run_at, created_at)
-		VALUES(?, ?, ?, ?, 'queued', ?, ?, ?)`,
-		kind, bookmarkID, snapshotID, trigger, DefaultMaxAttempts, now, now)
+		SELECT ?, b.id, ?, ?, 'queued', ?, ?, ?  FROM bookmarks b WHERE b.id = ?`,
+		kind, snapshotID, trigger, DefaultMaxAttempts, now, now, bookmarkID)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
-	return n > 0, err
+	if err != nil {
+		return false, err
+	}
+	if n > 0 {
+		return true, nil
+	}
+	var one int
+	switch err := s.db.QueryRowContext(ctx, `SELECT 1 FROM bookmarks WHERE id = ?`, bookmarkID).Scan(&one); {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, ErrNotFound
+	case err != nil:
+		return false, err
+	}
+	return false, nil
 }
 
 // EnqueueManual 入队一个手动任务，总是返回一个活跃任务：
@@ -374,4 +392,118 @@ func (s *Store) LatestSnapshotIDs(ctx context.Context, bookmarkIDs []int64) (map
 		out[bid] = sid
 	}
 	return out, rows.Err()
+}
+
+// DueBookmarks 返回已到自动更新时间的书签 id，最早到期的在前，最多 limit 个。
+//
+// 不存 next_snapshot_at：到期时间由 last_checked_at（没有时用 created_at）加上有效间隔算出，
+// 修改全局间隔后不需要批量重算。书签自己的间隔为 NULL 时继承 global，有效间隔为 0 表示关闭。
+// 有效间隔不会小于 minInterval：开发模式存下的 1 分钟间隔换到正式环境，按下限执行。
+// 已有排队或运行中的 snapshot 任务的书签被排除，否则它们会占满 limit，其他到期书签永远轮不到。
+func (s *Store) DueBookmarks(ctx context.Context, global, minInterval int64, limit int) ([]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		WITH eff AS (
+			SELECT b.id AS id,
+				COALESCE(b.last_checked_at, b.created_at) AS base,
+				COALESCE(b.snapshot_interval_minutes, ?1) AS minutes
+			FROM bookmarks b
+		)
+		SELECT id FROM eff
+		WHERE minutes > 0
+		  AND base + MAX(minutes, ?2) * 60 <= ?3
+		  AND NOT EXISTS (SELECT 1 FROM jobs j
+		                  WHERE j.bookmark_id = eff.id AND j.kind = ?4 AND j.status IN ('queued','running'))
+		ORDER BY base + MAX(minutes, ?2) * 60, id
+		LIMIT ?5`, global, minInterval, s.unix(), JobKindSnapshot, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// JobFilter 是 ListJobs 的筛选条件。零值表示不筛选。
+type JobFilter struct {
+	Status     string
+	BookmarkID int64
+	Limit      int
+}
+
+// JobListItem 是任务列表里的一项，附带书签的标题和 URL。
+type JobListItem struct {
+	Job
+	BookmarkTitle string `json:"bookmark_title"`
+	BookmarkURL   string `json:"bookmark_url"`
+}
+
+// ListJobs 返回最近的任务，新的在前。Limit 小于 1 时按 50 处理。
+func (s *Store) ListJobs(ctx context.Context, f JobFilter) ([]JobListItem, error) {
+	limit := f.Limit
+	if limit < 1 {
+		limit = 50
+	}
+	q := `SELECT ` + qualifiedJobCols + `, b.title, b.url
+		FROM jobs j JOIN bookmarks b ON b.id = j.bookmark_id WHERE 1=1`
+	var args []any
+	if f.Status != "" {
+		q += ` AND j.status = ?`
+		args = append(args, f.Status)
+	}
+	if f.BookmarkID > 0 {
+		q += ` AND j.bookmark_id = ?`
+		args = append(args, f.BookmarkID)
+	}
+	q += ` ORDER BY j.created_at DESC, j.id DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []JobListItem{}
+	for rows.Next() {
+		var it JobListItem
+		it.Job, err = scanJob(&jobWithBookmark{rows: rows, extra: []any{&it.BookmarkTitle, &it.BookmarkURL}})
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, it)
+	}
+	return items, rows.Err()
+}
+
+// qualifiedJobCols 是 jobCols 加上表别名 j，用于和 bookmarks 联表。
+const qualifiedJobCols = `j.id, j.kind, j.bookmark_id, j.snapshot_id, j.trigger, j.status, j.result, j.attempts, j.max_attempts,
+	j.run_at, j.started_at, j.finished_at, j.last_error, j.created_at, COALESCE(j.capture_url, '')`
+
+// jobWithBookmark 让 scanJob 在任务列之后继续读取联表带出的额外列。
+type jobWithBookmark struct {
+	rows  *sql.Rows
+	extra []any
+}
+
+func (j *jobWithBookmark) Scan(dest ...any) error {
+	return j.rows.Scan(append(dest, j.extra...)...)
+}
+
+// RetryJob 为失败的任务新建一个同类任务，或在该书签已有活跃任务时返回它，失败任务本身不改动。
+// 任务不存在返回 ErrNotFound，任务不是失败状态返回 ErrJobNotFailed。
+func (s *Store) RetryJob(ctx context.Context, id int64) (*Job, error) {
+	j, err := s.GetJob(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if j.Status != JobFailed {
+		return nil, ErrJobNotFailed
+	}
+	return s.EnqueueManual(ctx, j.Kind, j.BookmarkID, j.SnapshotID)
 }

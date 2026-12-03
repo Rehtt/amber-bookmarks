@@ -1,12 +1,13 @@
 import { useMutation } from '@tanstack/react-query'
 import { useState } from 'react'
 import { api } from '../api/client'
-import { useSettings, useUpdateSettings } from '../api/hooks'
+import { useSettings, useTestLLM, useUpdateSettings } from '../api/hooks'
 import type { Settings } from '../api/types'
 import ErrorNotice from '../components/ErrorNotice'
 import IntervalSelect from '../components/IntervalSelect'
 import { intervalError } from '../lib/format'
-import { btnPrimary, card, input, label } from '../lib/ui'
+import { invalidSettingLabels, llmFormError, llmFormFrom, llmPatch, llmTestBody, type LLMForm } from '../lib/llmSettings'
+import { btnPrimary, btnSecondary, card, input, label } from '../lib/ui'
 
 export default function SettingsPage() {
   const settings = useSettings()
@@ -15,6 +16,7 @@ export default function SettingsPage() {
       <h1 className="text-2xl font-semibold">设置</h1>
       <ErrorNotice error={settings.error} />
       {settings.data && <IntervalForm settings={settings.data} />}
+      {settings.data && <LLMSettingsForm settings={settings.data} />}
       <ChangePasswordForm />
     </div>
   )
@@ -45,7 +47,7 @@ function IntervalForm({ settings }: { settings: Settings }) {
           update.reset()
           const problem = intervalError(value, settings.min_interval_minutes, settings.max_interval_minutes)
           setLocalError(problem)
-          if (!problem) update.mutate(value)
+          if (!problem) update.mutate({ snapshot_interval_minutes: value })
         }}
       >
         <IntervalSelect
@@ -73,6 +75,121 @@ function IntervalForm({ settings }: { settings: Settings }) {
         <button type="submit" className={btnPrimary} disabled={update.isPending || !changed}>
           {update.isPending ? '保存中…' : '保存'}
         </button>
+      </form>
+    </section>
+  )
+}
+
+function LLMSettingsForm({ settings }: { settings: Settings }) {
+  const [form, setForm] = useState<LLMForm>(() => llmFormFrom(settings))
+  const [localError, setLocalError] = useState<string | null>(null)
+  const update = useUpdateSettings()
+  const test = useTestLLM()
+  const patch = llmPatch(settings, form)
+  const changed = Object.keys(patch).length > 0
+  const set = (v: Partial<LLMForm>) => {
+    setForm((f) => ({ ...f, ...v }))
+    update.reset()
+  }
+  const keyHint = settings.has_api_key
+    ? `已配置${settings.api_key_last4 ? `，末 4 位 ${settings.api_key_last4}` : ''}，留空保持不变`
+    : '尚未配置'
+
+  return (
+    <section className={card}>
+      <h2 className="mb-1 text-base font-semibold">摘要与 LLM</h2>
+      <p className="mb-4 text-sm text-slate-500">
+        使用 OpenAI 兼容的接口为快照生成摘要。页面正文会发送到这里配置的服务。
+      </p>
+      {settings.invalid_llm_settings && settings.invalid_llm_settings.length > 0 && (
+        <div role="alert" className="mb-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+          已保存的摘要设置有无效值（{invalidSettingLabels(settings.invalid_llm_settings)}），当前显示的是默认值，自动摘要已暂停。
+          保存一次即可恢复。
+        </div>
+      )}
+      <form
+        noValidate
+        className="space-y-4"
+        onSubmit={(e) => {
+          e.preventDefault()
+          update.reset()
+          const problem = llmFormError(settings, form)
+          setLocalError(problem)
+          // 保存成功后用服务端返回的设置重置表单：key 输入框清空，changed 变为 false，“已保存”才会显示。
+          if (!problem && changed) update.mutate(patch, { onSuccess: (data) => setForm(llmFormFrom(data)) })
+        }}
+      >
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={form.autoSummarize} onChange={(e) => set({ autoSummarize: e.target.checked })} />
+          新版本快照保存后自动生成摘要
+        </label>
+        <div>
+          <label htmlFor="llm-base-url" className={label}>接口地址</label>
+          <input id="llm-base-url" className={input} placeholder="https://api.openai.com/v1" value={form.baseURL}
+            onChange={(e) => set({ baseURL: e.target.value })} />
+        </div>
+        <div>
+          <label htmlFor="llm-model" className={label}>模型</label>
+          <input id="llm-model" className={input} value={form.model} onChange={(e) => set({ model: e.target.value })} />
+        </div>
+        <div>
+          <label htmlFor="llm-key" className={label}>API key</label>
+          {settings.api_key_from_env ? (
+            <p className="text-sm text-slate-600">由环境变量提供，不能在这里修改（{keyHint}）。</p>
+          ) : (
+            <>
+              <input id="llm-key" className={input} type="password" autoComplete="off" placeholder={keyHint}
+                value={form.apiKey} onChange={(e) => set({ apiKey: e.target.value, clearKey: false })} />
+              {settings.has_api_key && (
+                <label className="mt-2 flex items-center gap-2 text-sm text-slate-600">
+                  <input type="checkbox" checked={form.clearKey} disabled={form.apiKey !== ''}
+                    onChange={(e) => set({ clearKey: e.target.checked })} />
+                  清除已保存的 key
+                </label>
+              )}
+            </>
+          )}
+        </div>
+        <div>
+          <label htmlFor="llm-max" className={label}>最大输入字符数</label>
+          <input id="llm-max" className={input} inputMode="numeric" value={form.maxInputChars}
+            onChange={(e) => set({ maxInputChars: e.target.value })} />
+          <p className="mt-1 text-xs text-slate-500">
+            {settings.min_llm_max_input_chars} 到 {settings.max_llm_max_input_chars}，超出的正文会被截断。
+          </p>
+        </div>
+        <div>
+          <label htmlFor="llm-lang" className={label}>摘要语言</label>
+          <input id="llm-lang" className={input} value={form.language} onChange={(e) => set({ language: e.target.value })} />
+        </div>
+        <div>
+          <label htmlFor="llm-prompt" className={label}>提示词（任务说明）</label>
+          <textarea id="llm-prompt" className={input} rows={4} placeholder={settings.default_summary_prompt}
+            value={form.prompt} onChange={(e) => set({ prompt: e.target.value })} />
+          <p className="mt-1 text-xs text-slate-500">
+            留空使用内置默认（见占位文字）。语言要求和防提示注入的安全规则固定追加，这里改不了。
+          </p>
+        </div>
+        {localError && (
+          <div role="alert" className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">{localError}</div>
+        )}
+        <ErrorNotice error={update.error} />
+        {update.isSuccess && !changed && <p role="status" className="text-sm text-green-700">已保存</p>}
+        {test.data && (
+          <p role="status" className={`text-sm ${test.data.ok ? 'text-green-700' : 'text-red-700'}`}>
+            {test.data.ok ? `连接成功（${test.data.model}，${test.data.latency_ms} ms）` : test.data.message}
+          </p>
+        )}
+        <ErrorNotice error={test.error} />
+        <div className="flex gap-3">
+          <button type="submit" className={btnPrimary} disabled={update.isPending || !changed}>
+            {update.isPending ? '保存中…' : '保存'}
+          </button>
+          <button type="button" className={btnSecondary} disabled={test.isPending}
+            onClick={() => { test.reset(); test.mutate(llmTestBody(settings, form)) }}>
+            {test.isPending ? '测试中…' : '测试连接'}
+          </button>
+        </div>
       </form>
     </section>
   )

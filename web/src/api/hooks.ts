@@ -7,6 +7,9 @@ import type {
   BookmarkPatch,
   BookmarkDetail,
   SnapshotJob,
+  SnapshotDetail,
+  SettingsPatch,
+  LLMTestResult,
   Snapshot,
   BookmarkList,
   JobList,
@@ -66,9 +69,10 @@ export function useBookmarkList(p: ListParams) {
     placeholderData: keepPreviousData,
     refetchInterval: (q) =>
       jobPollInterval(
-        (q.state.data?.items ?? []).flatMap((b) =>
-          b.active_job_status ? [{ status: b.active_job_status, run_at: b.active_job_run_at ?? 0 }] : [],
-        ),
+        (q.state.data?.items ?? []).flatMap((b) => [
+          ...(b.active_job_status ? [{ status: b.active_job_status, run_at: b.active_job_run_at ?? 0 }] : []),
+          ...(b.active_summary_status ? [{ status: b.active_summary_status, run_at: b.active_summary_run_at ?? 0 }] : []),
+        ]),
       ),
   })
 }
@@ -94,8 +98,8 @@ export function useBookmark(id: number) {
     enabled: id > 0,
     queryFn: () => api<BookmarkDetail>('GET', `/api/bookmarks/${id}`),
     refetchInterval: (q) => {
-      const job = q.state.data?.latest_job
-      return job ? jobPollInterval([job]) : false
+      const jobs = [q.state.data?.latest_job, q.state.data?.latest_summary_job].filter((j) => j != null)
+      return jobPollInterval(jobs)
     },
   })
 }
@@ -174,8 +178,12 @@ export function useHistory(id: number, latestId?: number) {
 export function useSnapshot(id: number) {
   return useQuery({
     queryKey: ['bookmarks', 'snapshot', id],
-    queryFn: () => api<Snapshot>('GET', `/api/snapshots/${id}`),
+    queryFn: () => api<SnapshotDetail>('GET', `/api/snapshots/${id}`),
     enabled: id > 0,
+    refetchInterval: (q) => {
+      const job = q.state.data?.summary_job
+      return job ? jobPollInterval([job]) : false
+    },
   })
 }
 
@@ -208,9 +216,26 @@ export function useSettings() {
 export function useUpdateSettings() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (snapshotIntervalMinutes: number) =>
-      api<Settings>('PUT', '/api/settings', { snapshot_interval_minutes: snapshotIntervalMinutes }),
+    mutationFn: (patch: SettingsPatch) => api<Settings>('PUT', '/api/settings', patch),
     onSuccess: (data) => qc.setQueryData(qk.settings, data),
+  })
+}
+
+/** 测试连接。body 里的值是表单里尚未保存的，不传的字段用已保存的。 */
+export function useTestLLM() {
+  return useMutation({
+    mutationFn: (body: { llm_base_url?: string; llm_model?: string; llm_api_key?: string }) =>
+      api<LLMTestResult>('POST', '/api/settings/llm/test', body),
+  })
+}
+
+/** 对书签的某个版本手动生成摘要，snapshotId 省略时用最新版本。 */
+export function useGenerateSummary(bookmarkId: number) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (snapshotId?: number) =>
+      api<SnapshotJob>('POST', `/api/bookmarks/${bookmarkId}/summaries`, snapshotId ? { snapshot_id: snapshotId } : {}),
+    onSuccess: () => Promise.all([qc.invalidateQueries({ queryKey: qk.bookmarks }), qc.invalidateQueries({ queryKey: qk.jobs })]),
   })
 }
 

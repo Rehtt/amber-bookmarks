@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { useDeleteSnapshot, useHistory, useSnapshot, useSnapshotText } from '../api/hooks'
 import ErrorNotice from '../components/ErrorNotice'
+import SummaryPanel from '../components/SummaryPanel'
 import { formatTime } from '../lib/format'
 import { btnDanger, btnSecondary, card } from '../lib/ui'
 
@@ -51,7 +52,7 @@ export default function SnapshotViewer() {
           sandbox="allow-popups allow-popups-to-escape-sandbox" referrerPolicy="no-referrer" src={`${archive}/page.html`} />}
         {tab === '截图' && <img alt="整页截图" src={`${archive}/screenshot.jpg`} className="mx-auto max-w-full" />}
         {tab === '正文' && <><ErrorNotice error={text.error} /><p className="whitespace-pre-wrap break-words">{text.isPending ? '加载中…' : text.data || '未提取到正文'}</p></>}
-        {tab === '摘要' && <p className="text-sm text-slate-500">此版本暂无摘要。</p>}
+        {tab === '摘要' && <SummaryPanel bookmarkId={id} snapshotId={sid} summaries={item.summaries} job={item.summary_job} />}
       </section>
       <ErrorNotice error={history.error || del.error} />
       {confirmId === sid ? <div className="flex items-center gap-2">

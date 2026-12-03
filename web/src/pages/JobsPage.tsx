@@ -15,6 +15,8 @@ const FILTERS: { value: JobStatus | ''; label: string }[] = [
   { value: 'failed', label: '失败' },
 ]
 
+const KINDS: Record<string, string> = { snapshot: '快照', summarize: '摘要' }
+
 const TRIGGERS: Record<Job['trigger'], string> = { create: '创建', manual: '手动', auto: '自动' }
 
 export default function JobsPage() {
@@ -47,7 +49,8 @@ export default function JobsPage() {
               <Link to={`/bookmarks/${j.bookmark_id}`} className="min-w-0 flex-1 truncate font-medium text-blue-700 hover:underline">
                 {j.bookmark_title || j.bookmark_url}
               </Link>
-              <JobStatusBadge status={j.status} result={j.result} />
+              <span className="rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-600">{KINDS[j.kind] ?? j.kind}</span>
+              <JobStatusBadge status={j.status} result={j.result} kind={j.kind} />
               {j.status === 'failed' && (
                 <button className={btnSecondary} disabled={retry.isPending} onClick={() => retry.mutate(j.id)}>
                   重试

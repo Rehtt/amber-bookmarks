@@ -6,6 +6,7 @@ import type { Bookmark, BookmarkDetail, BookmarkInput, BookmarkPatch } from '../
 import SnapshotTimeline from '../components/SnapshotTimeline'
 import BookmarkForm from '../components/BookmarkForm'
 import ErrorNotice from '../components/ErrorNotice'
+import SummaryPanel from '../components/SummaryPanel'
 import { effectiveIntervalMinutes, formatTime, intervalLabel } from '../lib/format'
 import { btnDanger, btnSecondary, card } from '../lib/ui'
 
@@ -111,6 +112,20 @@ function Detail({ bookmark: b, pending, error, saved, onSave }: DetailProps) {
             已保存
           </p>
         )}
+      </section>
+
+      <section className={card}>
+        <h2 className="mb-3 text-base font-semibold">摘要</h2>
+        <SummaryPanel
+          bookmarkId={b.id}
+          summaries={b.latest_summary ? [b.latest_summary] : []}
+          job={b.latest_summary_job}
+          note={(s) =>
+            b.latest_summary && s.id === b.latest_summary.id
+              ? `来自 ${formatTime(b.latest_summary.snapshot_captured_at)} 的版本`
+              : null
+          }
+        />
       </section>
 
       <section className={card}>

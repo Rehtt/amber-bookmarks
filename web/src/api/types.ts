@@ -5,6 +5,9 @@ export interface AuthStatus {
 }
 
 export interface Bookmark {
+  latest_snapshot_id?: number
+  active_job_status?: 'queued' | 'running'
+  active_job_run_at?: number
   id: number
   url: string
   title: string
@@ -27,6 +30,7 @@ export interface BookmarkList {
 }
 
 export interface BookmarkInput {
+  snapshot_now?: boolean
   url: string
   title: string
   description: string
@@ -46,3 +50,27 @@ export interface RenameTagResult extends Tag {
 }
 
 export type SortKey = 'newest' | 'oldest' | 'title'
+
+export interface Snapshot {
+  id: number
+  bookmark_id: number
+  captured_at: number
+  final_url: string
+  page_title: string
+  has_mhtml: boolean
+  trigger: 'create' | 'manual' | 'auto'
+}
+
+export interface SnapshotJob {
+  id: number
+  status: 'queued' | 'running' | 'done' | 'failed'
+  result: 'created' | 'unchanged' | null
+  last_error: string | null
+  run_at: number
+}
+export interface BookmarkDetail extends Bookmark {
+  latest_snapshot: Snapshot | null
+  latest_job: SnapshotJob | null
+}
+
+export type BookmarkPatch = Partial<Omit<BookmarkInput, 'snapshot_now'>>

@@ -6,6 +6,7 @@ import BookmarkDetailPage from './pages/BookmarkDetailPage'
 import BookmarkListPage from './pages/BookmarkListPage'
 import NotFoundPage from './pages/NotFoundPage'
 import SettingsPage from './pages/SettingsPage'
+import SnapshotViewer from './pages/SnapshotViewer'
 import TagsPage from './pages/TagsPage'
 
 export default function App() {
@@ -17,6 +18,7 @@ export default function App() {
         <Route element={<Layout />}>
           <Route index element={<BookmarkListPage />} />
           <Route path="bookmarks/:id" element={<BookmarkDetailPage />} />
+          <Route path="bookmarks/:id/snapshots/:sid" element={<SnapshotViewer />} />
           <Route path="tags" element={<TagsPage />} />
           <Route path="settings" element={<SettingsPage />} />
           <Route path="*" element={<NotFoundPage />} />

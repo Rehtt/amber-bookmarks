@@ -7,6 +7,12 @@ export default function BookmarkCard({ bookmark: b }: { bookmark: Bookmark }) {
   const domain = domainOf(b.url)
   return (
     <article className={card}>
+      {b.latest_snapshot_id && (
+        <Link to={`/bookmarks/${b.id}/snapshots/${b.latest_snapshot_id}`}>
+          <img className="mb-3 aspect-video w-full rounded object-cover object-top" loading="lazy"
+            src={`/archive/${b.latest_snapshot_id}/thumb.jpg`} alt="查看最新快照" />
+        </Link>
+      )}
       <h2 className="truncate text-base font-semibold">
         <Link to={`/bookmarks/${b.id}`} className="text-slate-900 hover:text-blue-700">
           {b.title || domain}
@@ -37,7 +43,8 @@ export default function BookmarkCard({ bookmark: b }: { bookmark: Bookmark }) {
       )}
       <div className="mt-3 flex items-center justify-between text-xs text-slate-400">
         <span>创建于 {formatTime(b.created_at)}</span>
-        {b.last_error && (
+        {b.active_job_status && <span>{b.active_job_status === 'running' ? '正在抓取' : '排队中'}</span>}
+        {!b.active_job_status && b.last_error && (
           <span className="truncate rounded bg-red-50 px-1.5 py-0.5 text-red-700" title={b.last_error}>
             最近抓取失败
           </span>

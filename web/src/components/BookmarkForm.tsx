@@ -1,20 +1,23 @@
 import { useState } from 'react'
-import type { BookmarkInput } from '../api/types'
+import type { BookmarkInput, BookmarkPatch } from '../api/types'
+import { bookmarkPatch, sameField } from '../lib/bookmarkPatch'
 import { btnPrimary, input, label } from '../lib/ui'
 import ErrorNotice from './ErrorNotice'
 import IntervalSelect from './IntervalSelect'
 import TagInput from './TagInput'
 
-interface Props {
+type Props = {
   initial: BookmarkInput
   submitLabel: string
   pending: boolean
   /** 提交失败时由调用方传入的服务端错误 */
   error?: unknown
-  onSubmit: (input: BookmarkInput) => void
   /** 渲染在提交按钮旁边，例如取消或删除 */
   children?: React.ReactNode
-}
+} & (
+  | { onSubmit: (input: BookmarkInput) => void; onEdit?: never }
+  | { onEdit: (patch: BookmarkPatch) => void; onSubmit?: never }
+)
 
 const MIN_INTERVAL = 60
 const MAX_INTERVAL = 525600
@@ -31,16 +34,29 @@ function validate(v: BookmarkInput): string | null {
 }
 
 /** 新建和编辑共用。组件内部持有表单状态，调用方想重置时改 key。 */
-export default function BookmarkForm({ initial, submitLabel, pending, error, onSubmit, children }: Props) {
-  const [values, setValues] = useState(initial)
+export default function BookmarkForm({ initial, submitLabel, pending, error, onSubmit, onEdit, children }: Props) {
+  const [edits, setEdits] = useState<Partial<BookmarkInput>>({})
+  const values = { ...initial, ...edits }
   const [localError, setLocalError] = useState<string | null>(null)
-  const set = <K extends keyof BookmarkInput>(k: K, v: BookmarkInput[K]) => setValues((s) => ({ ...s, [k]: v }))
+  const set = <K extends keyof BookmarkInput>(key: K, value: BookmarkInput[K]) => setEdits((previous) => {
+    const next = { ...previous, [key]: value }
+    if (sameField(value, initial[key])) delete next[key]
+    return next
+  })
+
+  // 编辑模式下没有任何改动时禁用保存，避免点了没有反应。
+  const unchanged = onEdit !== undefined && Object.keys(bookmarkPatch(initial, values)).length === 0
 
   const submit = (e: React.SubmitEvent<HTMLFormElement>) => {
     e.preventDefault()
     const problem = validate(values)
     setLocalError(problem)
-    if (!problem) onSubmit({ ...values, url: values.url.trim() })
+    if (problem) return
+    if (onSubmit) {
+      onSubmit({ ...values, url: values.url.trim() })
+    } else {
+      if (!unchanged) onEdit(bookmarkPatch(initial, values))
+    }
   }
 
   return (
@@ -102,6 +118,12 @@ export default function BookmarkForm({ initial, submitLabel, pending, error, onS
           onChange={(v) => set('snapshot_interval_minutes', v)}
         />
       </div>
+      {values.snapshot_now !== undefined && (
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={values.snapshot_now} onChange={(e) => set('snapshot_now', e.target.checked)} />
+          保存后立即抓取快照
+        </label>
+      )}
       {localError && (
         <div role="alert" className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">
           {localError}
@@ -109,7 +131,7 @@ export default function BookmarkForm({ initial, submitLabel, pending, error, onS
       )}
       <ErrorNotice error={error} />
       <div className="flex items-center gap-3">
-        <button type="submit" className={btnPrimary} disabled={pending}>
+        <button type="submit" className={btnPrimary} disabled={pending || unchanged}>
           {pending ? '保存中…' : submitLabel}
         </button>
         {children}

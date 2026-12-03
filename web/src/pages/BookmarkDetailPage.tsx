@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { ApiError } from '../api/client'
 import { useBookmark, useDeleteBookmark, useUpdateBookmark } from '../api/hooks'
-import type { Bookmark, BookmarkInput } from '../api/types'
+import type { Bookmark, BookmarkDetail, BookmarkInput, BookmarkPatch } from '../api/types'
+import SnapshotTimeline from '../components/SnapshotTimeline'
 import BookmarkForm from '../components/BookmarkForm'
 import ErrorNotice from '../components/ErrorNotice'
 import { formatTime, intervalLabel } from '../lib/format'
@@ -15,16 +16,15 @@ export default function BookmarkDetailPage() {
   const valid = Number.isInteger(id) && id > 0
   const { data: bookmark, error, isPending } = useBookmark(valid ? id : 0)
 
-  // 保存用的 mutation 和“已保存”提示由这一层持有。下面 Detail 的 key 随 updated_at 变化，
-  // 保存成功后会重新挂载（让表单按服务端返回的值重置），放在 Detail 里的状态会随之丢失，
-  // mutate 的回调也不会触发。
+  const [revision, setRevision] = useState(0)
   const update = useUpdateBookmark(valid ? id : 0)
   const [saved, setSaved] = useState(false)
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined)
   useEffect(() => () => clearTimeout(timer.current), [])
-  const save = (input: BookmarkInput) =>
+  const save = (input: BookmarkPatch) =>
     update.mutate(input, {
       onSuccess: () => {
+        setRevision((n) => n + 1)
         setSaved(true)
         clearTimeout(timer.current)
         timer.current = setTimeout(() => setSaved(false), SAVED_NOTICE_MS)
@@ -41,12 +41,12 @@ export default function BookmarkDetailPage() {
       </div>
     )
   }
-  if (error) return <ErrorNotice error={error} />
+  if (error && !bookmark) return <ErrorNotice error={error} />
   if (isPending) return <p className="py-12 text-center text-slate-500">加载中…</p>
-  // 用 updated_at 作为 key：保存成功后表单按服务端返回的值重置。
+
   return (
     <Detail
-      key={`${bookmark.id}-${bookmark.updated_at}`}
+      key={`${bookmark.id}-${revision}`}
       bookmark={bookmark}
       pending={update.isPending}
       error={update.error}
@@ -65,11 +65,11 @@ const toInput = (b: Bookmark): BookmarkInput => ({
 })
 
 interface DetailProps {
-  bookmark: Bookmark
+  bookmark: BookmarkDetail
   pending: boolean
   error: unknown
   saved: boolean
-  onSave: (input: BookmarkInput) => void
+  onSave: (input: BookmarkPatch) => void
 }
 
 function Detail({ bookmark: b, pending, error, saved, onSave }: DetailProps) {
@@ -101,7 +101,7 @@ function Detail({ bookmark: b, pending, error, saved, onSave }: DetailProps) {
           submitLabel="保存修改"
           pending={pending}
           error={error}
-          onSubmit={onSave}
+          onEdit={onSave}
         />
         {saved && (
           <p role="status" className="mt-3 text-sm text-green-700">
@@ -111,8 +111,7 @@ function Detail({ bookmark: b, pending, error, saved, onSave }: DetailProps) {
       </section>
 
       <section className={card}>
-        <h2 className="mb-2 text-base font-semibold">快照</h2>
-        <p className="text-sm text-slate-500">快照功能将在后续版本提供。</p>
+        <SnapshotTimeline bookmark={b} />
         <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm text-slate-600">
           <dt className="text-slate-400">自动更新</dt>
           <dd>{intervalLabel(b.snapshot_interval_minutes)}</dd>

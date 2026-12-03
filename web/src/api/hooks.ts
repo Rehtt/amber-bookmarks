@@ -4,6 +4,10 @@ import type {
   AuthStatus,
   Bookmark,
   BookmarkInput,
+  BookmarkPatch,
+  BookmarkDetail,
+  SnapshotJob,
+  Snapshot,
   BookmarkList,
   RenameTagResult,
   SortKey,
@@ -54,11 +58,40 @@ export function useBookmarkList(p: ListParams) {
       return api<BookmarkList>('GET', `/api/bookmarks${qs ? `?${qs}` : ''}`)
     },
     placeholderData: keepPreviousData,
+    refetchInterval: (q) =>
+      jobPollInterval(
+        (q.state.data?.items ?? []).flatMap((b) =>
+          b.active_job_status ? [{ status: b.active_job_status, run_at: b.active_job_run_at ?? 0 }] : [],
+        ),
+      ),
   })
 }
 
+const JOB_POLL_MS = 2000
+const MAX_JOB_POLL_MS = 60_000
+
+// 有活跃任务时的轮询间隔。running 的任务和已到期的 queued 任务每 2 秒查一次；
+// 退避中的 queued 任务（run_at 在未来）等到接近执行时间再查，最长间隔 60 秒。没有活跃任务时返回 false。
+function jobPollInterval(jobs: { status: string; run_at: number }[]): number | false {
+  let next = Infinity
+  for (const j of jobs) {
+    if (j.status === 'running') return JOB_POLL_MS
+    if (j.status === 'queued') next = Math.min(next, j.run_at * 1000 - Date.now())
+  }
+  if (next === Infinity) return false
+  return Math.min(Math.max(next, JOB_POLL_MS), MAX_JOB_POLL_MS)
+}
+
 export function useBookmark(id: number) {
-  return useQuery({ queryKey: qk.bookmark(id), queryFn: () => api<Bookmark>('GET', `/api/bookmarks/${id}`) })
+  return useQuery({
+    queryKey: qk.bookmark(id),
+    enabled: id > 0,
+    queryFn: () => api<BookmarkDetail>('GET', `/api/bookmarks/${id}`),
+    refetchInterval: (q) => {
+      const job = q.state.data?.latest_job
+      return job ? jobPollInterval([job]) : false
+    },
+  })
 }
 
 export function useTags() {
@@ -86,7 +119,7 @@ export function useCreateBookmark() {
 export function useUpdateBookmark(id: number) {
   const invalidate = useInvalidateData()
   return useMutation({
-    mutationFn: (input: BookmarkInput) => api<Bookmark>('PATCH', `/api/bookmarks/${id}`, input),
+    mutationFn: (input: BookmarkPatch) => api<Bookmark>('PATCH', `/api/bookmarks/${id}`, input),
     onSuccess: invalidate,
   })
 }
@@ -114,4 +147,50 @@ export function useDeleteTag() {
     mutationFn: (id: number) => api<void>('DELETE', `/api/tags/${id}`),
     onSuccess: invalidate,
   })
+}
+
+export function useCapture(id: number) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: () => api<SnapshotJob>('POST', `/api/bookmarks/${id}/snapshots`, {}),
+    onSuccess: () => qc.invalidateQueries({ queryKey: qk.bookmarks }),
+  })
+}
+
+export function useHistory(id: number, latestId?: number) {
+  return useQuery({
+    queryKey: ['bookmarks', 'history', id, latestId],
+    queryFn: async () => (await api<{ items: Snapshot[] }>('GET', `/api/bookmarks/${id}/snapshots`)).items,
+    enabled: id > 0,
+  })
+}
+
+export function useSnapshot(id: number) {
+  return useQuery({
+    queryKey: ['bookmarks', 'snapshot', id],
+    queryFn: () => api<Snapshot>('GET', `/api/snapshots/${id}`),
+    enabled: id > 0,
+  })
+}
+
+export function useSnapshotText(id: number, enabled: boolean) {
+  return useQuery({
+    queryKey: ['bookmarks', 'snapshot', id, 'text'],
+    queryFn: async () => (await api<{ text: string }>('GET', `/api/snapshots/${id}/text`)).text,
+    enabled,
+  })
+}
+
+export function useDeleteSnapshot() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (id: number) => api<void>('DELETE', `/api/snapshots/${id}`),
+    // 刚删掉的版本不能重新请求：它会返回 404，让正在查看它的页面在跳走之前闪出错误。
+    onSuccess: (_, id) => qc.invalidateQueries({ queryKey: qk.bookmarks, predicate: (q) => !isSnapshotQuery(q.queryKey, id) }),
+  })
+}
+
+// 判断一个查询键是否属于某个快照：['bookmarks','snapshot',id] 及其子查询（如正文）。
+export function isSnapshotQuery(key: readonly unknown[], id: number): boolean {
+  return key[0] === 'bookmarks' && key[1] === 'snapshot' && key[2] === id
 }

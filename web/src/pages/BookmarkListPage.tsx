@@ -8,7 +8,7 @@ import ErrorNotice from '../components/ErrorNotice'
 import Pagination from '../components/Pagination'
 import { btnPrimary, card, input } from '../lib/ui'
 
-const EMPTY_INPUT: BookmarkInput = { url: '', title: '', description: '', tags: [], snapshot_interval_minutes: null }
+const EMPTY_INPUT: BookmarkInput = { snapshot_now: true, url: '', title: '', description: '', tags: [], snapshot_interval_minutes: null }
 
 const SORTS: { value: SortKey; label: string }[] = [
   { value: 'newest', label: '最新添加' },

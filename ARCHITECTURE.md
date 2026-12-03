@@ -295,10 +295,12 @@ LIMIT 20
 - **哈希**：argon2id（`golang.org/x/crypto/argon2`），参数 m=64MiB、t=2、p=1，以 PHC 字符串存储（参数随哈希保存，便于以后调整），用 `subtle.ConstantTimeCompare` 比较。选 argon2id 而不是 bcrypt，是因为 bcrypt 有 72 字节截断问题。
 - **登录限速**：在内存中做全局计数。1 分钟内失败 10 次后返回 429，持续 1 分钟。单用户场景按全局计数即可，不需要按 IP 区分，也就不必处理反向代理的 IP 问题。
   - 已知取舍：服务暴露在公网时，任何人每分钟发 10 次错误密码就能让管理员暂时登录不了。自托管单用户场景接受这一点。
+  - 用户名不匹配时也照常计算一次哈希，避免从响应时间区分“用户名不存在”和“密码错误”。改密码接口里当前密码错误同样计入失败次数。
+  - 登录和改密码在计算哈希之前用 `Limiter.Reserve` 原子地检查并占用一个名额，凭据正确时再 `Reset` 清零。不能先检查、验证失败后再记账：哈希要在信号量后面排队，并发突发里所有请求都会先通过检查，限速就失效了（实测 30 个并发的错误密码全部返回 401）。因为超时、数据库错误等与密码无关的原因提前结束的请求用 `Undo` 归还名额，否则别人断开连接就能耗光管理员的名额。锁定期间失败记录保留不清，到期时才清零，这样排队的请求取消也不能借 `Undo` 解除锁定。登录和改密码共用同一个计数器。
   - 先过限速检查，再计算哈希。哈希计算用容量为 2 的信号量限制并发，因为每次 argon2id 占用约 64MiB，并发请求不加限制会耗尽内存。
 - **会话**：
   - 32 字节随机 token，库里只存 sha256。
-  - Cookie 属性：`HttpOnly; SameSite=Lax; Path=/`，不设 Domain，有效期 30 天，滑动续期（超过 1 天才更新 `last_seen_at`）。
+  - Cookie 名为 `bookmark_session`，属性 `HttpOnly; SameSite=Lax; Path=/`，不设 Domain，有效期 30 天，滑动续期（超过 1 天才更新 `last_seen_at`，同时重发 cookie）。
   - `Secure` 默认自动判断：`r.TLS != nil`，或开启 `--trust-proxy` 时 `X-Forwarded-Proto=https`。可以用 `--cookie-secure=true|false` 强制。
   - 修改密码时作废其他所有会话。
 - **CSRF**：使用 Go 1.25 起标准库提供的 `http.CrossOriginProtection`，它依据 `Sec-Fetch-Site` 和 `Origin`/`Host` 拒绝跨源的非安全方法，包括登录请求。另外要求写接口使用 `Content-Type: application/json`。不需要 CSRF token。
@@ -367,6 +369,20 @@ LIMIT 20
 
 - 路由使用 Go 1.22+ 的 `ServeMux` 方法模式，不引入 chi。兜底的 SPA handler 注册为 `"/"`（不带方法），因为 `"GET /"` 与 `"/api/"` 会被 `ServeMux` 判为冲突。非 GET/HEAD 请求由 SPA handler 自己返回 405。
 - 错误统一为 `{"error":{"code","message"}}`。`/api/` 兜底路由返回 JSON 404。
+- 请求与响应约定：
+  - 写接口要求 `Content-Type: application/json`，否则返回 415。body 上限 1MB，超过返回 413。不允许未知字段和 JSON 之后的多余内容，违反时返回 400。
+  - 跨源的非安全方法由 `http.CrossOriginProtection` 在最外层拒绝，返回 403 和 `cross_origin`。
+  - 所有 `/api/*` 响应带 `Cache-Control: no-store`。未登录访问受保护接口返回 401。
+  - 时间字段是 Unix 秒。列表为空时返回 `[]`，不返回 `null`。
+- 书签接口：
+  - `snapshot_now` 在阶段 2 加入。阶段 1 带上这个字段会因未知字段返回 400。
+  - `GET /api/bookmarks` 的 `sort` 取值为 `newest`（默认）、`oldest`、`title`。`page` 从 1 起，`page_size` 默认 20、上限 100。参数不合法返回 400。`q` 上限 200 个字符，`%`、`_`、`\` 按字面匹配。
+  - 响应为 `{items,total,page,page_size}`。书签对象含 `id,url,title,description,tags,snapshot_interval_minutes,last_checked_at,last_snapshot_at,last_error,created_at,updated_at`。
+  - `PATCH` 只修改请求里出现的字段。`snapshot_interval_minutes` 有三种状态：不出现表示不改，`null` 表示继承全局，数字表示覆盖。间隔只能是 `null`、`0` 或 60 到 525600。空 body 返回 400。
+  - URL 重复返回 409：`{"error":{"code":"duplicate_url","message":...,"existing_id":N}}`。`PATCH` 改成别的书签的 URL 时同样返回 409。
+  - 标题最多 500 个字符，描述最多 5000 个字符。
+- 标签接口：`PATCH /api/tags/{id}` 返回 `{id,name,count,merged}`。`merged` 为 true 时，返回的是被并入的已有标签，`id` 与请求的不同。
+- 认证接口：setup 的 token 错误返回 403，已设置返回 409。登录失败返回 401，限速返回 429 和 `Retry-After`。改密码时当前密码错误返回 403，因为此时已登录。`/api/auth/status` 的响应是 `{setup_required, authenticated, username?}`。
 - **SPA 回退**，只对 GET 和 HEAD 生效：
   1. 路径在 dist 中存在，就直接返回文件。
   2. 否则，路径是 `/api`、`/assets`、`/archive` 或以它们加 `/` 开头，或最后一段包含 `.`（例如 `/favicon.ico`），返回 404。

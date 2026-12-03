@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目状态
 
-网络书签项目。已完成阶段 0（骨架）：Go 服务、前端脚手架、embed、SPA 回退、`/healthz`、Makefile。后续阶段见 `ARCHITECTURE.md` 第 13 节。
+网络书签项目。已完成阶段 0（骨架）和阶段 1（认证、书签和标签 CRUD、LIKE 搜索、列表和详情页）。后续阶段见 `ARCHITECTURE.md` 第 13 节。
 
 技术栈：后端 Go，前端 React + Vite + Tailwind CSS，前端依赖和构建脚本由 pnpm 管理。
 
@@ -22,7 +22,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 全新 clone 先运行 `make web-install`，之后 `make build`、`make test`、`make lint` 才能跑通（它们都要用 `web/node_modules`）。
 - 单个 Go 测试：`go test ./internal/httpapi -run TestSPA`
 - 前端单项：`cd web && pnpm typecheck`、`pnpm lint`、`pnpm test`
-- 运行二进制：`bin/bookmark [serve] [--listen ADDR] [--data-dir DIR]`，`bin/bookmark version` 输出版本。
+- 运行二进制：`bin/bookmark [serve] [--listen ADDR] [--data-dir DIR] [--trust-proxy] [--cookie-secure auto|true|false]`，`bin/bookmark version` 输出版本。
+- 首次启动时服务在日志里打印一次性 setup token，用它在 `/setup` 页设置用户名和密码。
+- 重置密码：`bin/bookmark passwd --data-dir DIR`。终端里会无回显地读两次密码，管道输入则每行读一个值（库里还没有账号时，第一行是用户名）。重置后所有会话失效。
 - 开发时在浏览器打开 `http://localhost:5173`，不要直接打开 8080，否则看到的是上次构建嵌入的前端。
 
 ## 注意事项

@@ -32,7 +32,7 @@ lint: ensure-dist
 	cd web && pnpm lint
 
 dev-api: ensure-dist
-	go run ./cmd/bookmark --data-dir ./data-dev
+	go run ./cmd/bookmark --data-dir ./data-dev --dev
 
 dev-web:
 	cd web && pnpm dev

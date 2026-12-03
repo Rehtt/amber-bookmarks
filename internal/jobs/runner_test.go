@@ -723,11 +723,12 @@ func TestStartFailureAllowsRetry(t *testing.T) {
 func TestSchedulerPausesWhileGlobalIntervalCorruptThenResumes(t *testing.T) {
 	e := newEnv(t, page("x"))
 	e.withSchedule(20 * time.Millisecond)
-	e.start()
 	b := e.bookmark("https://a.example/")
+	// 先写入损坏值再启动：否则某个 tick 可能在写入前读到合法间隔，又在测试推进时钟后才查到期书签，把它入队。
 	if err := e.st.SetSetting(context.Background(), "snapshot_interval_minutes", "oops"); err != nil {
 		t.Fatal(err)
 	}
+	e.start()
 
 	e.clk.Advance(30 * 24 * time.Hour)
 	time.Sleep(150 * time.Millisecond) // 多个 tick

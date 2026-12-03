@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -132,5 +133,86 @@ func TestParseInvalidPrivateNetworkEnvNamesVariable(t *testing.T) {
 	_, err := Parse(nil, env(map[string]string{"BOOKMARK_ALLOW_PRIVATE_NETWORK": "yes"}), io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "BOOKMARK_ALLOW_PRIVATE_NETWORK") {
 		t.Fatalf("错误应包含变量名: %v", err)
+	}
+}
+
+const testLLMKey = "sk-super-secret-1234567890"
+
+func TestLLMAPIKeyFromEnvOnly(t *testing.T) {
+	got, err := Parse(nil, env(map[string]string{"BOOKMARK_LLM_API_KEY": "  " + testLLMKey + " \n"}), io.Discard)
+	if err != nil || got.LLMAPIKey != testLLMKey {
+		t.Fatalf("环境变量应被读取并去掉首尾空白: %q, %v", got.LLMAPIKey, err)
+	}
+	if got, err = Parse(nil, env(nil), io.Discard); err != nil || got.LLMAPIKey != "" {
+		t.Fatalf("没设置时为空: %q, %v", got.LLMAPIKey, err)
+	}
+}
+
+// key 里的控制字符会让请求头非法，启动时就报错；错误输出里不能带 key。
+func TestLLMAPIKeyRejectsControlCharacters(t *testing.T) {
+	for _, key := range []string{"sk-a\tb", "sk-a\x00b", "sk-a\nb"} {
+		var out strings.Builder
+		_, err := Parse(nil, env(map[string]string{"BOOKMARK_LLM_API_KEY": key}), &out)
+		if err == nil {
+			t.Errorf("%q 应被拒绝", key)
+			continue
+		}
+		if strings.Contains(err.Error()+out.String(), "sk-a") {
+			t.Errorf("错误输出不应包含 key: %q / %q", err, out.String())
+		}
+	}
+}
+
+// 命令行参数会出现在 ps 和 /proc/*/cmdline 里，所以不能提供，试图传入必须报未知参数。
+func TestLLMAPIKeyHasNoFlag(t *testing.T) {
+	for _, args := range [][]string{
+		{"--llm-api-key", testLLMKey}, {"--llm-api-key=" + testLLMKey}, {"--api-key=" + testLLMKey}, {"-llm-api-key", testLLMKey},
+	} {
+		var out strings.Builder
+		_, err := Parse(args, env(nil), &out)
+		if err == nil {
+			t.Errorf("%v 应该被拒绝", args)
+		}
+	}
+	var usage strings.Builder
+	_, _ = Parse([]string{"-h"}, env(nil), &usage)
+	if strings.Contains(strings.ToLower(usage.String()), "llm") {
+		t.Errorf("用法说明里不应出现 LLM 参数:\n%s", usage.String())
+	}
+}
+
+// Config 被格式化打印时不能带出 key。
+func TestConfigFormattingRedactsLLMKey(t *testing.T) {
+	c := Config{Listen: "x", LLMAPIKey: testLLMKey}
+	for name, s := range map[string]string{
+		"%v": fmt.Sprintf("%v", c), "%+v": fmt.Sprintf("%+v", c), "%#v": fmt.Sprintf("%#v", c), "%s": fmt.Sprintf("%s", c),
+		"指针 %+v": fmt.Sprintf("%+v", &c),
+	} {
+		if strings.Contains(s, testLLMKey) || strings.Contains(s, "sk-super") {
+			t.Errorf("%s 泄露了 key: %s", name, s)
+		}
+		if !strings.Contains(s, "已隐藏") {
+			t.Errorf("%s 应显示已隐藏: %s", name, s)
+		}
+	}
+	// 没有 key 时不显示“已隐藏”。
+	if s := fmt.Sprintf("%+v", Config{Listen: "x"}); strings.Contains(s, "已隐藏") {
+		t.Errorf("没有 key 时不该有已隐藏: %s", s)
+	}
+	// 遮住只影响打印，字段本身不变。
+	if c.LLMAPIKey != testLLMKey {
+		t.Error("格式化不应修改 Config")
+	}
+}
+
+// 错误输出里也不能有 key（比如参数错误时把环境一并打印）。
+func TestParseErrorOutputDoesNotContainLLMKey(t *testing.T) {
+	var out strings.Builder
+	_, err := Parse([]string{"--cookie-secure=maybe"}, env(map[string]string{"BOOKMARK_LLM_API_KEY": testLLMKey}), &out)
+	if err == nil {
+		t.Fatal("应该报错")
+	}
+	if strings.Contains(out.String(), testLLMKey) || strings.Contains(err.Error(), testLLMKey) {
+		t.Errorf("错误输出泄露了 key: %q / %v", out.String(), err)
 	}
 }

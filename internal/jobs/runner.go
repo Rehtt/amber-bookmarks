@@ -8,8 +8,10 @@ import (
 	"log/slog"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"bookmark/internal/llm"
 	"bookmark/internal/snapshot"
 	"bookmark/internal/store"
 )
@@ -55,7 +57,19 @@ type Options struct {
 	Schedule time.Duration
 	// MinIntervalMinutes 是自动更新间隔的下限（分钟），默认 60。
 	MinIntervalMinutes int64
+	// Summarizer 生成摘要。为 nil 时不启动摘要 worker，摘要任务留在队列里。
+	Summarizer Summarizer
+	// LLMAPIKey 是环境变量 BOOKMARK_LLM_API_KEY 提供的 key，优先于库里保存的。
+	LLMAPIKey string
 }
+
+// Summarizer 是摘要的生成方，生产里是 *llm.Client，测试里换成假的。
+type Summarizer interface {
+	Summarize(ctx context.Context, cfg llm.Config, in llm.Input) (*llm.Result, error)
+}
+
+// summaryWorkers 是摘要 worker 的数量。LLM 请求最长 120 秒，单独成池，不占抓取浏览器的名额。
+const summaryWorkers = 1
 
 // Runner 持有 worker 池。
 type Runner struct {
@@ -68,7 +82,10 @@ type Runner struct {
 	schedule time.Duration
 	minMins  int64
 
-	wake chan struct{}
+	wake        chan struct{}
+	wakeSummary chan struct{}
+	summarizer  Summarizer
+	llmAPIKey   string
 
 	claimMu sync.Mutex // serializes claim/registration with bookmark deletion
 	mu      sync.Mutex
@@ -83,6 +100,8 @@ type Runner struct {
 	// settingBroken 记录全局间隔当前是否读取失败，只在 scheduleLoop 这一个 goroutine 里读写。
 	// 用来只在状态变化时记日志，否则损坏期间每个 tick 都会刷一条错误。
 	settingBroken bool
+	// summarySettingBroken 记录摘要设置当前是否损坏或读取失败。自动摘要的判断发生在多个快照 worker 里，所以用原子量。
+	summarySettingBroken atomic.Bool
 }
 
 type runningJob struct {
@@ -97,8 +116,11 @@ func New(o Options) *Runner {
 		st: o.Store, capturer: o.Capturer, files: o.Files,
 		clock: o.Clock, workers: o.Concurrency, poll: o.Poll,
 		schedule: o.Schedule, minMins: o.MinIntervalMinutes,
-		wake:    make(chan struct{}, 1),
-		running: map[int64]*runningJob{},
+		wake:        make(chan struct{}, 1),
+		wakeSummary: make(chan struct{}, 1),
+		summarizer:  o.Summarizer,
+		llmAPIKey:   o.LLMAPIKey,
+		running:     map[int64]*runningJob{},
 	}
 	if r.clock == nil {
 		r.clock = realClock{}
@@ -150,7 +172,13 @@ func (r *Runner) Start(ctx context.Context) error {
 	r.ctx, r.cancel = context.WithCancelCause(context.Background())
 	for range r.workers {
 		r.wg.Add(1)
-		go r.worker()
+		go r.worker(store.JobKindSnapshot, r.wake)
+	}
+	if r.summarizer != nil {
+		for range summaryWorkers {
+			r.wg.Add(1)
+			go r.worker(store.JobKindSummarize, r.wakeSummary)
+		}
 	}
 	r.wg.Add(1)
 	go r.purgeLoop()
@@ -159,11 +187,13 @@ func (r *Runner) Start(ctx context.Context) error {
 	return nil
 }
 
-// Wake 通知 worker 有新任务。入队之后调用。
+// Wake 通知 worker 有新任务。入队之后调用。抓取和摘要各有一个通道，一起通知，没有任务的池领不到就回去睡。
 func (r *Runner) Wake() {
-	select {
-	case r.wake <- struct{}{}:
-	default:
+	for _, c := range []chan struct{}{r.wake, r.wakeSummary} {
+		select {
+		case c <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -220,7 +250,8 @@ func (r *Runner) DeleteBookmark(ctx context.Context, id int64) error {
 	return nil
 }
 
-func (r *Runner) worker() {
+// worker 领取 kind 类型的任务并执行。wake 是这个池自己的唤醒通道，另有 poll 间隔兜底。
+func (r *Runner) worker(kind string, wake <-chan struct{}) {
 	defer r.wg.Done()
 	t := time.NewTicker(r.poll)
 	defer t.Stop()
@@ -228,7 +259,7 @@ func (r *Runner) worker() {
 		// 先把能领的任务领完，再睡。
 		for r.ctx.Err() == nil {
 			r.claimMu.Lock()
-			job, err := r.st.ClaimJob(r.ctx, store.JobKindSnapshot)
+			job, err := r.st.ClaimJob(r.ctx, kind)
 			if errors.Is(err, store.ErrNotFound) {
 				r.claimMu.Unlock()
 				break
@@ -246,7 +277,7 @@ func (r *Runner) worker() {
 			r.running[job.ID] = running
 			r.mu.Unlock()
 			r.claimMu.Unlock()
-			r.Wake()
+			wakeOthers(r, kind)
 			r.run(jobCtx, job)
 			r.mu.Lock()
 			if r.running[job.ID] == running {
@@ -259,9 +290,21 @@ func (r *Runner) worker() {
 		select {
 		case <-r.ctx.Done():
 			return
-		case <-r.wake:
+		case <-wake:
 		case <-t.C:
 		}
+	}
+}
+
+// wakeOthers 领到任务后唤醒同一个池里的其他 worker，让它们接着领队列里剩下的任务。
+func wakeOthers(r *Runner, kind string) {
+	c := r.wake
+	if kind == store.JobKindSummarize {
+		c = r.wakeSummary
+	}
+	select {
+	case c <- struct{}{}:
+	default:
 	}
 }
 
@@ -367,7 +410,13 @@ func (r *Runner) safeRunSnapshot(ctx context.Context, job *store.Job) (err error
 }
 
 func (r *Runner) run(jobCtx context.Context, job *store.Job) {
-	err := r.safeRunSnapshot(jobCtx, job)
+	var err error
+	switch job.Kind {
+	case store.JobKindSummarize:
+		err = r.safeRunSummarize(jobCtx, job)
+	default:
+		err = r.safeRunSnapshot(jobCtx, job)
+	}
 	if err == nil {
 		return
 	}
@@ -392,11 +441,14 @@ func (r *Runner) run(jobCtx context.Context, job *store.Job) {
 
 // handleFailure 按错误分类决定退避重试还是最终失败。
 func (r *Runner) handleFailure(ctx context.Context, job *store.Job, err error) {
-	msg := snapshot.UserMessage(err)
-	slog.Warn("快照任务失败", "job", job.ID, "bookmark", job.BookmarkID, "attempt", job.Attempts,
-		"retryable", snapshot.Retryable(err), "error", err)
+	msg, retryable, what := snapshot.UserMessage(err), snapshot.Retryable(err), "快照任务失败"
+	if job.Kind == store.JobKindSummarize {
+		msg, retryable, what = llm.UserMessage(err), llm.Retryable(err), "摘要任务失败"
+	}
+	slog.Warn(what, "job", job.ID, "bookmark", job.BookmarkID, "attempt", job.Attempts,
+		"retryable", retryable, "error", err)
 
-	if snapshot.Retryable(err) && job.Attempts < job.MaxAttempts {
+	if retryable && job.Attempts < job.MaxAttempts {
 		idx := min(job.Attempts-1, len(retryBackoff)-1)
 		runAt := r.clock.Now().Add(retryBackoff[idx]).Unix()
 		if e := r.st.RetryJobAt(ctx, job.ID, runAt, msg); e != nil {
@@ -404,7 +456,8 @@ func (r *Runner) handleFailure(ctx context.Context, job *store.Job, err error) {
 		}
 		return
 	}
-	// 最终失败：写书签的 last_error 和 last_checked_at，防止定时器反复重抓失败的站点。
+	// 最终失败。快照任务由 FailJob 写书签的 last_error 和 last_checked_at，防止定时器反复重抓失败的站点；
+	// 摘要任务只记在任务上，不影响书签。
 	if e := r.st.FailJob(ctx, job.ID, msg); e != nil {
 		slog.Error("记录任务失败失败", "job", job.ID, "error", e)
 	}

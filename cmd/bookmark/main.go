@@ -24,6 +24,7 @@ import (
 	"bookmark/internal/config"
 	"bookmark/internal/httpapi"
 	"bookmark/internal/jobs"
+	"bookmark/internal/llm"
 	"bookmark/internal/netguard"
 	"bookmark/internal/snapshot"
 	"bookmark/internal/store"
@@ -134,7 +135,11 @@ func serve(cfg config.Config) error {
 	if err != nil {
 		return err
 	}
-	runnerOpts := jobs.Options{Store: st, Files: files, Capturer: capturer, Concurrency: cfg.SnapshotConcurrency}
+	llmClient := &llm.Client{}
+	runnerOpts := jobs.Options{
+		Store: st, Files: files, Capturer: capturer, Concurrency: cfg.SnapshotConcurrency,
+		Summarizer: llmClient, LLMAPIKey: cfg.LLMAPIKey,
+	}
 	minInterval := int64(jobs.DefaultMinIntervalMinutes)
 	if cfg.Dev {
 		slog.Warn("开发模式：最小快照间隔为 1 分钟，调度每 10 秒检查一次，不要用于生产环境")
@@ -149,7 +154,10 @@ func serve(cfg config.Config) error {
 	defer runner.Stop(context.Background())
 
 	srv := &http.Server{
-		Handler:           httpapi.New(httpapi.Deps{Store: st, Auth: authSvc, Runner: runner, Files: files, MinIntervalMinutes: minInterval}, web.FS()),
+		Handler: httpapi.New(httpapi.Deps{
+			Store: st, Auth: authSvc, Runner: runner, Files: files, MinIntervalMinutes: minInterval,
+			LLM: llmClient, LLMAPIKey: cfg.LLMAPIKey,
+		}, web.FS()),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

@@ -45,6 +45,9 @@ type NewSnapshot struct {
 	Text        string
 	Trigger     string
 	DurationMS  int64
+	// EnqueueSummary 为真时，CompleteSnapshot 在保存新版本的同一个事务里入队一个自动摘要任务。
+	// 内容未变化（没有新版本）时不入队。调用方在调用前根据“LLM 已配置且自动摘要开启”决定。
+	EnqueueSummary bool
 }
 
 const snapshotCols = `id, bookmark_id, captured_at, final_url, http_status, page_title, content_hash,
@@ -157,10 +160,21 @@ func (s *Store) CompleteSnapshot(ctx context.Context, jobID int64, in NewSnapsho
 		created = errors.Is(err, sql.ErrNoRows) || hash != in.ContentHash
 		result := ResultUnchanged
 		if created {
-			if _, err = insertVersion(ctx, tx, in, now); err != nil {
+			versionID, err := insertVersion(ctx, tx, in, now)
+			if err != nil {
 				return err
 			}
 			result = ResultCreated
+			if in.EnqueueSummary {
+				// 与版本同一个事务：版本和自动摘要任务要么都在，要么都不在，崩溃也不会丢摘要。
+				// INSERT OR IGNORE：该版本已有活跃摘要任务时不重复（新版本刚插入，实际不会发生，仅作防御）。
+				if _, err = tx.ExecContext(ctx, `
+					INSERT OR IGNORE INTO jobs(kind, bookmark_id, snapshot_id, trigger, status, max_attempts, run_at, created_at)
+					VALUES(?, ?, ?, ?, 'queued', ?, ?, ?)`,
+					JobKindSummarize, bid, versionID, TriggerAuto, DefaultMaxAttempts, now, now); err != nil {
+					return err
+				}
+			}
 		}
 		if err = updateAfterCapture(ctx, tx, in, now, created); err != nil {
 			return err

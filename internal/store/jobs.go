@@ -335,12 +335,18 @@ type ActiveJob struct {
 // ActiveJobs 返回一批书签各自进行中的 snapshot 任务（queued 或 running）。没有活跃任务的书签不在结果里。
 // 用一条 IN 查询，列表页不需要逐条查。
 func (s *Store) ActiveJobs(ctx context.Context, bookmarkIDs []int64) (map[int64]ActiveJob, error) {
+	return s.ActiveJobsOfKind(ctx, JobKindSnapshot, bookmarkIDs)
+}
+
+// ActiveJobsOfKind 返回一批书签各自进行中的 kind 类型任务。同一书签有多个时（summarize 按版本各有一个）
+// 取运行中的，否则取计划执行最早的。
+func (s *Store) ActiveJobsOfKind(ctx context.Context, kind string, bookmarkIDs []int64) (map[int64]ActiveJob, error) {
 	out := map[int64]ActiveJob{}
 	if len(bookmarkIDs) == 0 {
 		return out, nil
 	}
 	args := make([]any, 0, len(bookmarkIDs)+1)
-	args = append(args, JobKindSnapshot)
+	args = append(args, kind)
 	for _, id := range bookmarkIDs {
 		args = append(args, id)
 	}
@@ -357,6 +363,9 @@ func (s *Store) ActiveJobs(ctx context.Context, bookmarkIDs []int64) (map[int64]
 		var j ActiveJob
 		if err := rows.Scan(&id, &j.Status, &j.RunAt); err != nil {
 			return nil, err
+		}
+		if prev, ok := out[id]; ok && (prev.Status == JobRunning || (j.Status != JobRunning && prev.RunAt <= j.RunAt)) {
+			continue
 		}
 		out[id] = j
 	}

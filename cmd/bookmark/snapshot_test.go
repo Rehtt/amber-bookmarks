@@ -214,7 +214,8 @@ func TestSnapshotWorkflow(t *testing.T) {
 	click("正文")
 	check(`document.body.innerText.includes('Edition 1')`)
 	click("摘要")
-	check(`document.body.innerText.includes('此版本暂无摘要')`)
+	// 测试里没有配置 LLM：空状态文案和“尚未配置”的提示都应出现。
+	check(`document.body.innerText.includes('还没有摘要') && document.body.innerText.includes('尚未配置 LLM')`)
 	run(chromedp.Click(`//a[normalize-space(.)='上一版']`))
 	click("正文")
 	check(`document.body.innerText.includes('Edition 0')`)

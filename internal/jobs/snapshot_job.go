@@ -60,6 +60,9 @@ func (r *Runner) runSnapshot(ctx context.Context, job *store.Job) error {
 		PageTitle: cap.Title, Description: cap.Description, ContentHash: hash,
 		Dir: staged.Dir(), HTMLSize: int64(len(page)), HasMHTML: len(cap.MHTML) > 0,
 		Text: text.Content, Trigger: trigger, DurationMS: cap.Duration.Milliseconds(),
+		// 新版本产生的同一个事务里入队自动摘要。设置在事务之前读：它与事务之间的极小竞态最坏是
+		// 多一次或漏一次自动摘要，版本和任务仍然同生同灭。
+		EnqueueSummary: r.autoSummaryEnabled(ctx),
 	})
 	if !created {
 		// 入库失败（包括书签在这期间被删除）：删掉刚提交的目录，不留孤儿。
@@ -71,5 +74,6 @@ func (r *Runner) runSnapshot(ctx context.Context, job *store.Job) error {
 		}
 		return err
 	}
+	r.Wake() // 事务里可能入队了摘要任务
 	return nil
 }

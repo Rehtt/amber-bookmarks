@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
+	"unicode"
 )
 
 const (
@@ -25,6 +27,26 @@ type Config struct {
 	TrustProxy          bool   // 为真时认 X-Forwarded-Proto 来判断是否 HTTPS
 	CookieSecure        string // auto / true / false
 	Dev                 bool   // 开发模式：最小快照间隔放宽到 1 分钟，调度每 10 秒检查一次
+	// LLMAPIKey 来自环境变量 BOOKMARK_LLM_API_KEY，优先于设置页保存的 key。
+	// 只提供环境变量，不提供命令行参数：命令行参数会出现在 ps 和 /proc/*/cmdline 里。
+	LLMAPIKey string
+}
+
+// String 和 GoString 遮住 API key，避免 Config 被 %v、%+v、%#v 打印进日志时泄露。
+func (c Config) String() string   { return c.redacted().format("%v") }
+func (c Config) GoString() string { return c.redacted().format("%#v") }
+
+func (c Config) redacted() Config {
+	if c.LLMAPIKey != "" {
+		c.LLMAPIKey = "[已隐藏]"
+	}
+	return c
+}
+
+// format 用不带方法的类型打印，避免 String 递归调用自己。
+func (c Config) format(verb string) string {
+	type plain Config
+	return fmt.Sprintf(verb, plain(c))
 }
 
 // Parse 解析 serve 子命令的参数。getenv 通常是 os.Getenv，测试时可以替换。
@@ -50,6 +72,13 @@ func Parse(args []string, getenv func(string) string, output io.Writer) (Config,
 	// 命令行优先：只有没传 flag 时才看环境变量，非法的环境变量因此不会挡住显式覆盖。
 	privateSet := false
 	fs.Visit(func(f *flag.Flag) { privateSet = privateSet || f.Name == "allow-private-network" })
+	c.LLMAPIKey = strings.TrimSpace(getenv("BOOKMARK_LLM_API_KEY"))
+	if strings.ContainsFunc(c.LLMAPIKey, unicode.IsControl) {
+		// 不在错误信息里带上 key 本身。
+		err := fmt.Errorf("BOOKMARK_LLM_API_KEY 不能包含控制字符（换行、制表符等）")
+		reportError(fs, output, err)
+		return Config{}, err
+	}
 	if v := getenv("BOOKMARK_ALLOW_PRIVATE_NETWORK"); !privateSet && v != "" {
 		b, err := strconv.ParseBool(v)
 		if err != nil {

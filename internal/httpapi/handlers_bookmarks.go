@@ -24,6 +24,9 @@ type bookmarkJSON struct {
 	LatestSnapshotID        int64    `json:"latest_snapshot_id,omitempty"`
 	ActiveJobStatus         string   `json:"active_job_status,omitempty"`
 	ActiveJobRunAt          int64    `json:"active_job_run_at,omitempty"`
+	ActiveSummaryStatus     string   `json:"active_summary_status,omitempty"`
+	ActiveSummaryRunAt      int64    `json:"active_summary_run_at,omitempty"`
+	SummarySnippet          string   `json:"summary_snippet,omitempty"`
 	ID                      int64    `json:"id"`
 	URL                     string   `json:"url"`
 	Title                   string   `json:"title"`
@@ -131,11 +134,27 @@ func (s *server) handleGetBookmark(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
+	sum, err := s.store.LatestSummary(r.Context(), id)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	// 摘要任务跟着最新版本走：版本还没有摘要时，这里能看到它的生成中或失败状态。
+	var sumJob *store.Job
+	if latest != nil {
+		sumJob, err = s.store.LatestJobForSnapshot(r.Context(), store.JobKindSummarize, latest.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			s.writeStoreError(w, r, err)
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, struct {
 		bookmarkJSON
-		LatestJob      *store.Job      `json:"latest_job"`
-		LatestSnapshot *store.Snapshot `json:"latest_snapshot"`
-	}{toBookmarkJSON(*b), job, latest})
+		LatestJob        *store.Job               `json:"latest_job"`
+		LatestSnapshot   *store.Snapshot          `json:"latest_snapshot"`
+		LatestSummary    *store.LatestSummaryItem `json:"latest_summary"`
+		LatestSummaryJob *store.Job               `json:"latest_summary_job"`
+	}{toBookmarkJSON(*b), job, latest, sum, sumJob})
 }
 
 func (s *server) handleUpdateBookmark(w http.ResponseWriter, r *http.Request) {
@@ -240,7 +259,17 @@ func (s *server) handleListBookmarks(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	activeSummary, err := s.store.ActiveJobsOfKind(r.Context(), store.JobKindSummarize, ids)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
 	latest, err := s.store.LatestSnapshotIDs(r.Context(), ids)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	snippets, err := s.store.LatestSummaryContents(r.Context(), ids)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -249,6 +278,9 @@ func (s *server) handleListBookmarks(w http.ResponseWriter, r *http.Request) {
 	for i, b := range res.Items {
 		items[i] = toBookmarkJSON(b)
 		items[i].LatestSnapshotID = latest[b.ID]
+		items[i].SummarySnippet = summarySnippet(snippets[b.ID])
+		items[i].ActiveSummaryStatus = activeSummary[b.ID].Status
+		items[i].ActiveSummaryRunAt = activeSummary[b.ID].RunAt
 		items[i].ActiveJobStatus = active[b.ID].Status
 		items[i].ActiveJobRunAt = active[b.ID].RunAt
 	}

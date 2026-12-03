@@ -10,6 +10,7 @@ import (
 
 	"bookmark/internal/auth"
 	"bookmark/internal/jobs"
+	"bookmark/internal/llm"
 	"bookmark/internal/snapshot"
 	"bookmark/internal/store"
 )
@@ -22,6 +23,10 @@ type Deps struct {
 	Auth   *auth.Service
 	// MinIntervalMinutes 是自动更新间隔的下限（分钟），0 表示默认的 60。开发模式下为 1。
 	MinIntervalMinutes int64
+	// LLM 用于“测试连接”。为 nil 时测试接口返回 503。
+	LLM *llm.Client
+	// LLMAPIKey 是环境变量提供的 key，优先于设置页保存的。
+	LLMAPIKey string
 }
 
 const appCSP = "default-src 'self'; img-src 'self' data:; frame-src 'self'; " +
@@ -34,11 +39,14 @@ type server struct {
 	auth   *auth.Service
 
 	minIntervalMinutes int64
+	llm                *llm.Client
+	llmAPIKey          string
 }
 
 // New 返回完整的 HTTP handler。ui 是前端构建产物的根文件系统。
 func New(deps Deps, ui fs.FS) http.Handler {
-	s := &server{store: deps.Store, auth: deps.Auth, files: deps.Files, runner: deps.Runner, minIntervalMinutes: deps.MinIntervalMinutes}
+	s := &server{store: deps.Store, auth: deps.Auth, files: deps.Files, runner: deps.Runner,
+		minIntervalMinutes: deps.MinIntervalMinutes, llm: deps.LLM, llmAPIKey: deps.LLMAPIKey}
 	if s.minIntervalMinutes <= 0 {
 		s.minIntervalMinutes = jobs.DefaultMinIntervalMinutes
 	}
@@ -82,6 +90,8 @@ func New(deps Deps, ui fs.FS) http.Handler {
 	mux.Handle("POST /api/jobs/{id}/retry", authed(s.handleRetryJob))
 	mux.Handle("GET /api/settings", authed(s.handleGetSettings))
 	mux.Handle("PUT /api/settings", authed(s.handlePutSettings))
+	mux.Handle("POST /api/settings/llm/test", authed(s.handleTestLLM))
+	mux.Handle("POST /api/bookmarks/{id}/summaries", authed(s.handleGenerateSummary))
 
 	mux.Handle("GET /api/tags", authed(s.handleListTags))
 	mux.Handle("PATCH /api/tags/{id}", authed(s.handleRenameTag))

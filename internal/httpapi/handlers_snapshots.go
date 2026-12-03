@@ -89,10 +89,21 @@ func (s *server) snapshot(w http.ResponseWriter, r *http.Request) *store.Snapsho
 
 func (s *server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	if item := s.snapshot(w, r); item != nil {
+		sums, err := s.store.ListSummaries(r.Context(), item.ID)
+		if err != nil {
+			s.internalError(w, r, err)
+			return
+		}
+		job, err := s.store.LatestJobForSnapshot(r.Context(), store.JobKindSummarize, item.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			s.internalError(w, r, err)
+			return
+		}
 		writeJSON(w, http.StatusOK, struct {
 			*store.Snapshot
-			Summaries []string `json:"summaries"`
-		}{item, []string{}})
+			Summaries  []store.Summary `json:"summaries"`
+			SummaryJob *store.Job      `json:"summary_job"`
+		}{item, sums, job})
 	}
 }
 

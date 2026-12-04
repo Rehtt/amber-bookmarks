@@ -119,12 +119,13 @@ func (s *Store) LLMSettings(ctx context.Context) (LLMSettings, error) {
 // SetLLMSettings 校验并保存部分更新，全部字段在一个事务里写入，任何一个不合法就一个都不写。
 // 校验失败返回 *ValidationError。
 func (s *Store) SetLLMSettings(ctx context.Context, u LLMSettingsUpdate) error {
-	return s.SetSettings(ctx, nil, u)
+	_, err := s.SetSettings(ctx, nil, u, nil)
+	return err
 }
 
-// SetSettings 在一个事务里保存全局快照间隔（interval 非 nil 时）和 LLM 设置的部分更新。
-// 间隔的取值范围由调用方校验；LLM 字段在这里校验，任何一个不合法就一个都不写。
-func (s *Store) SetSettings(ctx context.Context, interval *int64, u LLMSettingsUpdate) error {
+// SetSettings 在一个事务里保存全局快照间隔、LLM 设置和出站代理的部分更新。
+// 间隔的取值范围由调用方校验，其余字段在这里校验。成功时返回本次更新保存的代理，清除或未修改代理时为 nil。
+func (s *Store) SetSettings(ctx context.Context, interval *int64, u LLMSettingsUpdate, proxyURL *string) (*url.URL, error) {
 	type kv struct{ key, value string }
 	var writes []kv
 
@@ -137,14 +138,14 @@ func (s *Store) SetSettings(ctx context.Context, interval *int64, u LLMSettingsU
 	if u.BaseURL != nil {
 		v, err := normalizeBaseURL(*u.BaseURL)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		writes = append(writes, kv{keyLLMBaseURL, v})
 	}
 	if u.Model != nil {
 		v := strings.TrimSpace(*u.Model)
 		if utf8.RuneCountInString(v) > maxLLMModelChars {
-			return &ValidationError{Msg: fmt.Sprintf("模型名最多 %d 个字符", maxLLMModelChars)}
+			return nil, &ValidationError{Msg: fmt.Sprintf("模型名最多 %d 个字符", maxLLMModelChars)}
 		}
 		writes = append(writes, kv{keyLLMModel, v})
 	}
@@ -152,43 +153,60 @@ func (s *Store) SetSettings(ctx context.Context, interval *int64, u LLMSettingsU
 		v := strings.TrimSpace(*u.APIKey)
 		// 控制字符（换行、制表符、NUL 等）放进请求头会让 net/http 报错，被当成网络错误反复重试，错误信息也误导。
 		if strings.ContainsFunc(v, unicode.IsControl) {
-			return &ValidationError{Msg: "API key 不能包含控制字符（换行、制表符等）"}
+			return nil, &ValidationError{Msg: "API key 不能包含控制字符（换行、制表符等）"}
 		}
 		writes = append(writes, kv{keyLLMAPIKey, v})
 	}
 	if u.MaxInputChars != nil {
 		if *u.MaxInputChars < MinLLMMaxInputChars || *u.MaxInputChars > MaxLLMMaxInputChars {
-			return &ValidationError{Msg: fmt.Sprintf("最大输入字符数必须在 %d 到 %d 之间", MinLLMMaxInputChars, MaxLLMMaxInputChars)}
+			return nil, &ValidationError{Msg: fmt.Sprintf("最大输入字符数必须在 %d 到 %d 之间", MinLLMMaxInputChars, MaxLLMMaxInputChars)}
 		}
 		writes = append(writes, kv{keyLLMMaxInputChars, strconv.Itoa(*u.MaxInputChars)})
 	}
 	if u.Language != nil {
 		v := strings.TrimSpace(*u.Language)
 		if utf8.RuneCountInString(v) > maxSummaryLanguageChars {
-			return &ValidationError{Msg: fmt.Sprintf("摘要语言最多 %d 个字符", maxSummaryLanguageChars)}
+			return nil, &ValidationError{Msg: fmt.Sprintf("摘要语言最多 %d 个字符", maxSummaryLanguageChars)}
 		}
 		writes = append(writes, kv{keySummaryLanguage, v})
 	}
 	if u.Prompt != nil {
 		v := strings.TrimSpace(*u.Prompt)
 		if utf8.RuneCountInString(v) > maxSummaryPromptChars {
-			return &ValidationError{Msg: fmt.Sprintf("提示词最多 %d 个字符", maxSummaryPromptChars)}
+			return nil, &ValidationError{Msg: fmt.Sprintf("提示词最多 %d 个字符", maxSummaryPromptChars)}
 		}
 		writes = append(writes, kv{keySummaryPrompt, v})
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
+
+	var upstream *url.URL
+	if proxyURL != nil {
+		upstream, err = proxyUpdate(ctx, tx, *proxyURL)
+		if err != nil {
+			return nil, err
+		}
+		value := ""
+		if upstream != nil {
+			value = upstream.String()
+		}
+		writes = append(writes, kv{keyProxyURL, value})
+	}
+
 	now := s.unix()
 	for _, w := range writes {
 		if _, err := tx.ExecContext(ctx, upsertSetting, w.key, w.value, now); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return upstream, nil
 }
 
 // NormalizeBaseURL 校验并规范化 LLM 的 base URL：只允许 http 和 https，要有主机名，不带用户信息、查询串和片段，

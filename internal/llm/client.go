@@ -8,7 +8,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -25,15 +28,43 @@ const (
 
 // Client 调用 OpenAI 兼容的 chat/completions。零值可用。
 type Client struct {
-	// HTTP 为 nil 时用默认客户端。测试里替换。
+	// HTTP 为 nil 时使用内部客户端。测试里替换。
 	HTTP *http.Client
+
+	once        sync.Once
+	defaultHTTP *http.Client
+	proxy       atomic.Pointer[url.URL]
 }
 
 func (c *Client) httpClient() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return http.DefaultClient
+	return c.defaultClient()
+}
+
+func (c *Client) defaultClient() *http.Client {
+	c.once.Do(func() {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = func(req *http.Request) (*url.URL, error) {
+			if u := c.proxy.Load(); u != nil {
+				return u, nil
+			}
+			return http.ProxyFromEnvironment(req)
+		}
+		c.defaultHTTP = &http.Client{Transport: transport}
+	})
+	return c.defaultHTTP
+}
+
+// SetProxy 切换后续请求使用的代理，nil 时沿用环境变量的代理设置。
+func (c *Client) SetProxy(u *url.URL) {
+	if u != nil {
+		copyURL := *u
+		u = &copyURL
+	}
+	c.proxy.Store(u)
+	c.defaultClient().CloseIdleConnections()
 }
 
 type chatMessage struct {
@@ -110,7 +141,7 @@ func truncateSummary(s string) string {
 //
 // 推理模型（例如 OpenAI 的 o 系列和 GPT-5 系列）拒绝 max_tokens 和非默认的 temperature，返回 400 并在
 // error.message 里点名。遇到这种 400 时在同一次调用里重发一次：去掉 temperature，改用 max_completion_tokens。
-// 最多发两次，不缓存“这个模型要降级”的判断，客户端保持无状态。
+// 最多发两次，不缓存“这个模型要降级”的判断。
 func (c *Client) chat(ctx context.Context, cfg Config, timeout time.Duration, tokens int, msgs []chatMessage) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

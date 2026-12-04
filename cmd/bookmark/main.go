@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -136,6 +137,18 @@ func serve(cfg config.Config) error {
 		return err
 	}
 	llmClient := &llm.Client{}
+	applyProxy := func(u *url.URL) {
+		proxy.SetUpstream(u)
+		llmClient.SetProxy(u)
+	}
+	upstream, redacted, err := st.ProxySetting(ctx)
+	if err != nil {
+		return fmt.Errorf("读取出站代理设置: %w", err)
+	}
+	if upstream != nil {
+		applyProxy(upstream)
+		slog.Info("已加载出站代理", "proxy", redacted)
+	}
 	runnerOpts := jobs.Options{
 		Store: st, Files: files, Capturer: capturer, Concurrency: cfg.SnapshotConcurrency,
 		Summarizer: llmClient, LLMAPIKey: cfg.LLMAPIKey,
@@ -156,7 +169,7 @@ func serve(cfg config.Config) error {
 	srv := &http.Server{
 		Handler: httpapi.New(httpapi.Deps{
 			Store: st, Auth: authSvc, Runner: runner, Files: files, MinIntervalMinutes: minInterval,
-			LLM: llmClient, LLMAPIKey: cfg.LLMAPIKey,
+			LLM: llmClient, LLMAPIKey: cfg.LLMAPIKey, ApplyProxy: applyProxy,
 		}, web.FS()),
 		ReadHeaderTimeout: 10 * time.Second,
 	}

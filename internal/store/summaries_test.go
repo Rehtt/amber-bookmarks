@@ -123,7 +123,7 @@ func TestLLMSettingsCorruptValuesFallBackToDefaults(t *testing.T) {
 func TestSetSettingsWritesIntervalAndLLMInOneTransaction(t *testing.T) {
 	s, _ := newClockStore(t)
 	iv := int64(1440)
-	if err := s.SetSettings(ctx, &iv, LLMSettingsUpdate{Model: strPtr("m1")}); err != nil {
+	if _, err := s.SetSettings(ctx, &iv, LLMSettingsUpdate{Model: strPtr("m1")}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if v, _, _ := s.SnapshotIntervalSetting(ctx); v != 1440 {
@@ -132,11 +132,47 @@ func TestSetSettingsWritesIntervalAndLLMInOneTransaction(t *testing.T) {
 	// LLM 字段不合法时间隔也不写。
 	iv2 := int64(60)
 	var ve *ValidationError
-	if err := s.SetSettings(ctx, &iv2, LLMSettingsUpdate{BaseURL: strPtr("ftp://x")}); !errors.As(err, &ve) {
+	if _, err := s.SetSettings(ctx, &iv2, LLMSettingsUpdate{BaseURL: strPtr("ftp://x")}, nil); !errors.As(err, &ve) {
 		t.Fatalf("err = %v", err)
 	}
 	if v, _, _ := s.SnapshotIntervalSetting(ctx); v != 1440 {
 		t.Errorf("被拒绝的请求改了间隔: %d", v)
+	}
+}
+
+func TestSetSettingsProxyURL(t *testing.T) {
+	s, _ := newClockStore(t)
+	const want = "socks5h://alice:proxy-secret@proxy.example:1080"
+	interval := int64(1440)
+	upstream, err := s.SetSettings(ctx, &interval, LLMSettingsUpdate{Model: strPtr("m1")}, strPtr("  SOCKS5H://alice:proxy-secret@proxy.example:1080  "))
+	if err != nil || upstream == nil || upstream.String() != want {
+		t.Fatalf("保存代理 = %v, %v", upstream, err)
+	}
+	if got, _, err := s.GetSetting(ctx, keyProxyURL); err != nil || got != want {
+		t.Fatalf("库里的代理 = %q, %v", got, err)
+	}
+
+	changedInterval := int64(60)
+	_, err = s.SetSettings(ctx, &changedInterval, LLMSettingsUpdate{Model: strPtr("m2")}, strPtr("http://alice:proxy-secret@proxy.example:bad"))
+	var validation *ValidationError
+	if !errors.As(err, &validation) || strings.Contains(validation.Msg, "proxy-secret") {
+		t.Fatalf("应返回脱敏的 ValidationError，实际 %v", err)
+	}
+	if got, err := s.SnapshotIntervalMinutes(ctx); err != nil || got != interval {
+		t.Errorf("校验失败后的间隔 = %d, %v", got, err)
+	}
+	if got, err := s.LLMSettings(ctx); err != nil || got.Model != "m1" {
+		t.Errorf("校验失败后的模型 = %q, %v", got.Model, err)
+	}
+	if got, _, err := s.GetSetting(ctx, keyProxyURL); err != nil || got != want {
+		t.Errorf("校验失败后的代理 = %q, %v", got, err)
+	}
+
+	if upstream, err := s.SetSettings(ctx, nil, LLMSettingsUpdate{}, strPtr("")); err != nil || upstream != nil {
+		t.Fatalf("清除代理 = %v, %v", upstream, err)
+	}
+	if got, _, err := s.GetSetting(ctx, keyProxyURL); err != nil || got != "" {
+		t.Fatalf("清除后库里的代理 = %q, %v", got, err)
 	}
 }
 

@@ -82,7 +82,7 @@ func newEnvWith(t *testing.T, extra Deps) *testEnv {
 	}
 	runner := jobs.New(jobs.Options{Store: st, Files: files})
 	srv := httptest.NewServer(New(Deps{Store: st, Auth: a, Files: files, Runner: runner, MinIntervalMinutes: extra.MinIntervalMinutes,
-		LLM: extra.LLM, LLMAPIKey: extra.LLMAPIKey}, ui))
+		LLM: extra.LLM, LLMAPIKey: extra.LLMAPIKey, ApplyProxy: extra.ApplyProxy}, ui))
 	t.Cleanup(srv.Close)
 	return &testEnv{t: t, srv: srv, auth: a, store: st, clock: clk, files: files}
 }

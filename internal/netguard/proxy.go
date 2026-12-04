@@ -9,8 +9,10 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -30,14 +32,16 @@ type ctxKey int
 const hostAllowedKey ctxKey = iota
 
 // Proxy 是只监听 127.0.0.1 的 HTTP/CONNECT 转发代理。
-// 目标 IP 在真正建立连接的那一刻检查，所以不存在 DNS rebinding 的时间差。
+// 直连时在建立连接前检查目标 IP，走上游时先检查本地解析结果。
 type Proxy struct {
-	policy *Policy
-	ln     net.Listener
-	srv    *http.Server
-	tr     *http.Transport
-	dialer *net.Dialer
-	now    func() time.Time
+	policy   *Policy
+	ln       net.Listener
+	srv      *http.Server
+	tr       *http.Transport
+	dialer   *net.Dialer
+	lookup   func(context.Context, string) ([]netip.Addr, error)
+	upstream atomic.Pointer[url.URL]
+	now      func() time.Time
 
 	mu      sync.Mutex
 	blocked map[string]time.Time // 主机名 → 最近一次被拦截的时间
@@ -57,6 +61,9 @@ func NewProxy(policy *Policy) (*Proxy, error) {
 		now:     time.Now,
 		blocked: map[string]time.Time{},
 		tunnels: map[net.Conn]struct{}{},
+		lookup: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		},
 	}
 	p.dialer = &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second, ControlContext: p.control}
 	p.tr = &http.Transport{
@@ -84,6 +91,16 @@ func (p *Proxy) Addr() string { return p.ln.Addr().String() }
 
 // URL 返回传给 Chrome --proxy-server 的值。
 func (p *Proxy) URL() string { return "http://" + p.Addr() }
+
+// SetUpstream 切换后续拨号使用的上游。u 由 ParseUpstream 校验，nil 表示直连。
+func (p *Proxy) SetUpstream(u *url.URL) {
+	if u != nil {
+		copyURL := *u
+		u = &copyURL
+	}
+	p.upstream.Store(u)
+	p.tr.CloseIdleConnections()
+}
 
 // Close 关闭代理和所有已建立的隧道。
 func (p *Proxy) Close() error {
@@ -137,11 +154,25 @@ func (p *Proxy) control(ctx context.Context, network, address string, _ syscall.
 	return nil
 }
 
-// dial 建立到 hostport 的连接。主机名在允许名单里时跳过 IP 检查。
+// dial 建立到 hostport 的连接。允许名单里的目标可以绕过上游直连。
 func (p *Proxy) dial(ctx context.Context, hostport string) (net.Conn, error) {
 	host, _, err := net.SplitHostPort(hostport)
 	if err != nil {
 		return nil, err
+	}
+	if upstream := p.upstream.Load(); upstream != nil {
+		ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+		defer cancel()
+
+		direct, err := p.checkUpstreamTarget(ctx, host)
+		if err != nil {
+			p.recordBlocked(host)
+			return nil, err
+		}
+		if !direct {
+			// 保留原始主机名，上游的解析结果可能与本地不同，仍存在 DNS rebinding 风险。
+			return dialUpstream(ctx, upstream, hostport)
+		}
 	}
 	ctx = context.WithValue(ctx, hostAllowedKey, p.policy.HostAllowed(host))
 	conn, err := p.dialer.DialContext(ctx, "tcp", hostport)

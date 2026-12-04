@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"sync"
 
 	"bookmark/internal/auth"
 	"bookmark/internal/jobs"
@@ -27,6 +29,8 @@ type Deps struct {
 	LLM *llm.Client
 	// LLMAPIKey 是环境变量提供的 key，优先于设置页保存的。
 	LLMAPIKey string
+	// ApplyProxy 在代理保存后应用新地址，nil 地址表示清除代理。
+	ApplyProxy func(*url.URL)
 }
 
 const appCSP = "default-src 'self'; img-src 'self' data:; frame-src 'self'; " +
@@ -41,12 +45,14 @@ type server struct {
 	minIntervalMinutes int64
 	llm                *llm.Client
 	llmAPIKey          string
+	applyProxy         func(*url.URL)
+	proxyMu            sync.Mutex // 让代理的应用顺序与提交顺序一致
 }
 
 // New 返回完整的 HTTP handler。ui 是前端构建产物的根文件系统。
 func New(deps Deps, ui fs.FS) http.Handler {
 	s := &server{store: deps.Store, auth: deps.Auth, files: deps.Files, runner: deps.Runner,
-		minIntervalMinutes: deps.MinIntervalMinutes, llm: deps.LLM, llmAPIKey: deps.LLMAPIKey}
+		minIntervalMinutes: deps.MinIntervalMinutes, llm: deps.LLM, llmAPIKey: deps.LLMAPIKey, applyProxy: deps.ApplyProxy}
 	if s.minIntervalMinutes <= 0 {
 		s.minIntervalMinutes = jobs.DefaultMinIntervalMinutes
 	}

@@ -17,7 +17,8 @@ type settingsJSON struct {
 	MaxIntervalMinutes      int64 `json:"max_interval_minutes"`
 	// InvalidStoredValue 为 true 表示库里保存的间隔已损坏，上面返回的是默认值，保存一次即可覆盖。
 	// 在此之前调度器暂停自动更新。
-	InvalidStoredValue bool `json:"invalid_stored_value,omitempty"`
+	InvalidStoredValue bool   `json:"invalid_stored_value,omitempty"`
+	ProxyURL           string `json:"proxy_url"`
 
 	AutoSummarize    bool   `json:"auto_summarize"`
 	LLMBaseURL       string `json:"llm_base_url"`
@@ -55,11 +56,16 @@ func (s *server) settings(r *http.Request) (settingsJSON, error) {
 	if err != nil {
 		return settingsJSON{}, err
 	}
+	_, proxyURL, err := s.store.ProxySetting(r.Context())
+	if err != nil {
+		return settingsJSON{}, err
+	}
 	return settingsJSON{
 		SnapshotIntervalMinutes: v,
 		MinIntervalMinutes:      s.minIntervalMinutes,
 		MaxIntervalMinutes:      maxIntervalMinutes,
 		InvalidStoredValue:      invalid,
+		ProxyURL:                proxyURL,
 
 		AutoSummarize:      l.AutoSummarize,
 		LLMBaseURL:         l.BaseURL,
@@ -94,6 +100,7 @@ func (s *server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 func (s *server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SnapshotIntervalMinutes *int64  `json:"snapshot_interval_minutes"`
+		ProxyURL                *string `json:"proxy_url"`
 		AutoSummarize           *bool   `json:"auto_summarize"`
 		LLMBaseURL              *string `json:"llm_base_url"`
 		LLMModel                *string `json:"llm_model"`
@@ -109,7 +116,7 @@ func (s *server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		AutoSummarize: req.AutoSummarize, BaseURL: req.LLMBaseURL, Model: req.LLMModel, APIKey: req.LLMAPIKey,
 		MaxInputChars: req.LLMMaxInputChars, Language: req.SummaryLanguage, Prompt: req.SummaryPrompt,
 	}
-	if req.SnapshotIntervalMinutes == nil && llmUpdate.Empty() {
+	if req.SnapshotIntervalMinutes == nil && req.ProxyURL == nil && llmUpdate.Empty() {
 		writeError(w, http.StatusBadRequest, "invalid_request", "没有要修改的字段")
 		return
 	}
@@ -123,10 +130,17 @@ func (s *server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// 间隔和 LLM 字段在同一个事务里先校验后写入：任何一个不合法都不会保存其他字段。
-	if err := s.store.SetSettings(r.Context(), req.SnapshotIntervalMinutes, llmUpdate); err != nil {
+	if req.ProxyURL != nil && s.applyProxy != nil {
+		s.proxyMu.Lock()
+		defer s.proxyMu.Unlock()
+	}
+	upstream, err := s.store.SetSettings(r.Context(), req.SnapshotIntervalMinutes, llmUpdate, req.ProxyURL)
+	if err != nil {
 		s.writeStoreError(w, r, err)
 		return
+	}
+	if req.ProxyURL != nil && s.applyProxy != nil {
+		s.applyProxy(upstream)
 	}
 	out, err := s.settings(r)
 	if err != nil {

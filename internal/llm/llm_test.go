@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -45,6 +46,45 @@ func okBody(content string) string {
 
 func cfgFor(f *fakeServer) Config {
 	return Config{BaseURL: f.URL + "/v1/", Model: "test-model", APIKey: testKey}
+}
+
+func TestClientSetProxy(t *testing.T) {
+	origin := newFake(t, http.StatusOK, okBody("直连"))
+	requests := make(chan string, 2)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.RequestURI
+		_, _ = w.Write([]byte(okBody("经代理")))
+	}))
+	t.Cleanup(proxy.Close)
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := &Client{}
+	client.SetProxy(proxyURL)
+	cfg := cfgFor(origin)
+	res, err := client.Summarize(t.Context(), cfg, Input{Text: "正文"})
+	if err != nil || res.Content != "经代理" {
+		t.Fatalf("代理请求 = %+v, %v", res, err)
+	}
+	select {
+	case got := <-requests:
+		if want := origin.URL + "/v1/chat/completions"; got != want {
+			t.Fatalf("代理收到的请求目标 = %q，想要 %q", got, want)
+		}
+	default:
+		t.Fatal("代理没有收到请求")
+	}
+
+	client.SetProxy(nil)
+	res, err = client.Summarize(t.Context(), cfg, Input{Text: "正文"})
+	if err != nil || res.Content != "直连" {
+		t.Fatalf("清除代理后的请求 = %+v, %v", res, err)
+	}
+	if len(requests) != 0 {
+		t.Error("清除代理后仍经过代理")
+	}
 }
 
 func TestSummarizeRequestFormat(t *testing.T) {

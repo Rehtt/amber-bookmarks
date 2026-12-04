@@ -5,7 +5,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/url"
 	"strconv"
+	"strings"
+
+	"bookmark/internal/netguard"
 )
 
 const (
@@ -13,6 +18,7 @@ const (
 	keyAdminPasswordHash = "admin_password_hash"
 
 	keySnapshotInterval = "snapshot_interval_minutes"
+	keyProxyURL         = "proxy_url"
 )
 
 // DefaultSnapshotIntervalMinutes 是全局默认快照间隔：7 天。
@@ -45,6 +51,55 @@ func (s *Store) SetSetting(ctx context.Context, key, value string) error {
 
 const upsertSetting = `INSERT INTO settings(key, value, updated_at) VALUES(?, ?, ?)
 	ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+
+// ProxySetting 返回可应用的上游代理和供设置页显示的脱敏地址。损坏的值只用于显示。
+func (s *Store) ProxySetting(ctx context.Context) (upstream *url.URL, redacted string, err error) {
+	raw, _, err := s.GetSetting(ctx, keyProxyURL)
+	if err != nil {
+		return nil, "", err
+	}
+	u, err := netguard.ParseUpstream(raw)
+	if err != nil {
+		slog.Warn("已保存的出站代理无效，忽略该设置", "error", err)
+		// 仍可展示能解析出主机的 URL，例如协议不受支持或端口缺失的旧值。
+		if parsed, err := url.Parse(strings.TrimSpace(raw)); err == nil && parsed.Host != "" {
+			return nil, parsed.Redacted(), nil
+		}
+		return nil, "", nil
+	}
+	if u == nil {
+		return nil, "", nil
+	}
+	return u, u.Redacted(), nil
+}
+
+// proxyUpdate 校验提交的地址，并在有匹配的用户名时用已保存的密码替换脱敏占位符。
+func proxyUpdate(ctx context.Context, tx *sql.Tx, raw string) (*url.URL, error) {
+	u, err := netguard.ParseUpstream(raw)
+	if err != nil {
+		return nil, &ValidationError{Msg: err.Error()}
+	}
+	if u == nil {
+		return nil, nil
+	}
+	if submitted, _ := u.User.Password(); submitted != "xxxxx" {
+		return u, nil
+	}
+	var saved string
+	err = tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, keyProxyURL).Scan(&saved)
+	if errors.Is(err, sql.ErrNoRows) {
+		return u, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if previous, err := url.Parse(strings.TrimSpace(saved)); err == nil && previous.User.Username() == u.User.Username() {
+		if secret, ok := previous.User.Password(); ok {
+			u.User = url.UserPassword(u.User.Username(), secret)
+		}
+	}
+	return u, nil
+}
 
 // AdminCredentials 返回管理员凭据。还没有设置过密码时 found 为 false。
 func (s *Store) AdminCredentials(ctx context.Context) (creds AdminCredentials, found bool, err error) {

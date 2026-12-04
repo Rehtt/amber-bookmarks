@@ -163,23 +163,22 @@ func (p *Policy) HostAllowed(host string) bool {
 
 // IPAllowed 报告 ip 是否可以连接：全放行、命中允许的 CIDR，或不在拦截表里。
 func (p *Policy) IPAllowed(ip netip.Addr) bool {
-	if p.allowPrivate {
-		return true
-	}
+	return p.allowPrivate || p.cidrAllowed(ip) || !IsBlockedAddr(ip)
+}
+
+// cidrAllowed 报告 ip 是否命中显式配置的 IP 或 CIDR。
+func (p *Policy) cidrAllowed(ip netip.Addr) bool {
 	ip = normalize(ip)
-	if !ip.IsValid() {
-		return false
-	}
 	for _, c := range p.cidrs {
 		if c.Contains(ip) {
 			return true
 		}
 	}
-	return !IsBlockedAddr(ip)
+	return false
 }
 
 // CheckURL 在导航前做一次预检，让用户在大多数情况下拿到明确的错误信息。
-// 真正的防护在代理的拨号环节，预检和代理之间的时间差不影响安全。
+// 代理的拨号环节会独立检查目标地址。
 // 只拦截"解析出的地址全部不允许"的情况。DNS 解析失败时不报错，交给浏览器自己处理。
 func (p *Policy) CheckURL(ctx context.Context, rawURL string) error {
 	u, err := url.Parse(rawURL)

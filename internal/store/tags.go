@@ -77,6 +77,14 @@ func setTags(ctx context.Context, tx execer, bookmarkID int64, tags []string) er
 	if _, err := tx.ExecContext(ctx, `DELETE FROM bookmark_tags WHERE bookmark_id = ?`, bookmarkID); err != nil {
 		return err
 	}
+	if err := addTags(ctx, tx, bookmarkID, tags); err != nil {
+		return err
+	}
+	return deleteOrphanTags(ctx, tx)
+}
+
+// addTags 追加标签，保留已有的关联和标签名写法。
+func addTags(ctx context.Context, tx execer, bookmarkID int64, tags []string) error {
 	for _, name := range tags {
 		// tags.name 列是 NOCASE，已有同名标签时 IGNORE。
 		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO tags(name) VALUES(?)`, name); err != nil {
@@ -88,7 +96,7 @@ func setTags(ctx context.Context, tx execer, bookmarkID int64, tags []string) er
 			return err
 		}
 	}
-	return deleteOrphanTags(ctx, tx)
+	return nil
 }
 
 func deleteOrphanTags(ctx context.Context, tx execer) error {

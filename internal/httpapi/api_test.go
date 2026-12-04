@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -606,6 +607,101 @@ func TestListSearchFilterPaging(t *testing.T) {
 			t.Errorf("GET %.40s = %d %s", q, r.StatusCode, r.body)
 		}
 	}
+}
+
+func TestListBookmarkSnapshotTextSearch(t *testing.T) {
+	e := newEnv(t)
+	c := e.loggedIn()
+	article := c.createBookmark(map[string]any{"url": "https://article.example/", "title": "Article", "snapshot_now": false})
+	metadata := c.createBookmark(map[string]any{"url": "https://metadata.example/", "title": "needle", "snapshot_now": false})
+	sn, err := e.store.InsertSnapshot(t.Context(), store.NewSnapshot{BookmarkID: article.ID, Text: "up\n\tneedle down"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.store.InsertSnapshot(t.Context(), store.NewSnapshot{BookmarkID: metadata.ID, Text: "unrelated text"}); err != nil {
+		t.Fatal(err)
+	}
+
+	fetchPage := func(page int) map[string]json.RawMessage {
+		t.Helper()
+		r := c.get(fmt.Sprintf("/api/bookmarks?q=needle&sort=oldest&page_size=1&page=%d", page))
+		mustStatus(t, r, http.StatusOK)
+		var l struct {
+			Items []map[string]json.RawMessage `json:"items"`
+			Total int                          `json:"total"`
+		}
+		r.json(&l)
+		if l.Total != 2 || len(l.Items) != 1 {
+			t.Fatalf("page %d: %s", page, r.body)
+		}
+		return l.Items[0]
+	}
+	item := fetchPage(1)
+	for field, want := range map[string]string{
+		"id":                       strconv.FormatInt(article.ID, 10),
+		"text_snippet":             `"up needle down"`,
+		"text_snippet_snapshot_id": strconv.FormatInt(sn.ID, 10),
+		"text_snippet_captured_at": strconv.FormatInt(sn.CapturedAt, 10),
+	} {
+		if got := string(item[field]); got != want {
+			t.Errorf("%s = %q, want %q", field, got, want)
+		}
+	}
+	metadataItem := fetchPage(2)
+	if string(metadataItem["id"]) != strconv.FormatInt(metadata.ID, 10) {
+		t.Errorf("metadata match = %v", metadataItem)
+	}
+	r := c.get(fmt.Sprintf("/api/bookmarks/%d", article.ID))
+	mustStatus(t, r, http.StatusOK)
+	var detail map[string]json.RawMessage
+	r.json(&detail)
+	for _, field := range []string{"text_snippet", "text_snippet_snapshot_id", "text_snippet_captured_at"} {
+		if _, ok := metadataItem[field]; ok {
+			t.Errorf("只命中标题的列表项包含 %s", field)
+		}
+		if _, ok := detail[field]; ok {
+			t.Errorf("详情包含 %s", field)
+		}
+	}
+
+	for _, q := range []string{`a"b`, "OR", "NOT", "*", "(", "x:y", "needle OR other", `"needle`, "(needle", "needle*", "ne\x00edle"} {
+		t.Run(q, func(t *testing.T) {
+			mustStatus(t, c.get("/api/bookmarks?q="+url.QueryEscape(q)), http.StatusOK)
+		})
+	}
+}
+
+func TestListBookmarkSnapshotTextSearchSpecialQueries(t *testing.T) {
+	e := newEnv(t)
+	c := e.loggedIn()
+	article := c.createBookmark(map[string]any{"url": "https://article.example/", "snapshot_now": false})
+	other := c.createBookmark(map[string]any{"url": "https://other.example/", "snapshot_now": false})
+	const phrase = "foo AND bar"
+	if _, err := e.store.InsertSnapshot(t.Context(), store.NewSnapshot{BookmarkID: article.ID, Text: phrase}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.store.InsertSnapshot(t.Context(), store.NewSnapshot{BookmarkID: other.ID, Text: "foo then bar"}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, q := range []string{`"`, `"""`, "AND", "a OR b", "NOT x", "abc*", "(((", "NEAR(a b)", "^abc", "a\x00bc"} {
+		t.Run(q, func(t *testing.T) {
+			mustStatus(t, c.get("/api/bookmarks?q="+url.QueryEscape(q)), http.StatusOK)
+		})
+	}
+
+	t.Run(phrase, func(t *testing.T) {
+		r := c.get("/api/bookmarks?q=" + url.QueryEscape(phrase))
+		mustStatus(t, r, http.StatusOK)
+		var list struct {
+			Items []bookmarkJSON `json:"items"`
+			Total int            `json:"total"`
+		}
+		r.json(&list)
+		if list.Total != 1 || len(list.Items) != 1 || list.Items[0].ID != article.ID {
+			t.Errorf("搜索 %q 应只命中书签 %d: %s", phrase, article.ID, r.body)
+		}
+	})
 }
 
 func TestTagsAPI(t *testing.T) {

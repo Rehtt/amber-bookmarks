@@ -62,7 +62,7 @@ type BookmarkUpdate struct {
 
 // ListParams 是列表查询参数。
 type ListParams struct {
-	Q        string // 对标题、URL、描述、标签名做子串匹配
+	Q        string // 匹配标题、URL、描述、标签名，至少 3 个字符时也匹配历史快照正文
 	Tag      string // 按标签名精确匹配（不区分大小写）
 	Sort     string // newest（默认）/ oldest / title
 	Page     int    // 从 1 开始
@@ -132,31 +132,41 @@ func (s *Store) CreateBookmark(ctx context.Context, in NewBookmark) (*Bookmark, 
 		return nil, &DuplicateError{ExistingID: id}
 	}
 
-	now := s.unix()
-	res, err := tx.ExecContext(ctx, `
-		INSERT INTO bookmarks(url, normalized_url, title, description, snapshot_interval_minutes, created_at, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?)`,
-		display, normalized, in.Title, in.Description, in.SnapshotIntervalMinutes, now, now)
+	id, err := insertBookmark(ctx, tx, in, display, normalized, tags, s.unix())
 	if err != nil {
 		return nil, err
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
+	if err := deleteOrphanTags(ctx, tx); err != nil {
 		return nil, err
-	}
-	if err := setTags(ctx, tx, id, tags); err != nil {
-		return nil, err
-	}
-	if in.SnapshotNow {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO jobs(kind, bookmark_id, trigger, status, max_attempts, run_at, created_at)
-            VALUES(?, ?, ?, 'queued', ?, ?, ?)`, JobKindSnapshot, id, TriggerCreate, DefaultMaxAttempts, now, now); err != nil {
-			return nil, err
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return s.GetBookmark(ctx, id)
+}
+
+func insertBookmark(ctx context.Context, tx *sql.Tx, in NewBookmark, display, normalized string, tags []string, now int64) (int64, error) {
+	res, err := tx.ExecContext(ctx, `
+		INSERT INTO bookmarks(url, normalized_url, title, description, snapshot_interval_minutes, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		display, normalized, in.Title, in.Description, in.SnapshotIntervalMinutes, now, now)
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	if err := addTags(ctx, tx, id, tags); err != nil {
+		return 0, err
+	}
+	if in.SnapshotNow {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO jobs(kind, bookmark_id, trigger, status, max_attempts, run_at, created_at)
+            VALUES(?, ?, ?, 'queued', ?, ?, ?)`, JobKindSnapshot, id, TriggerCreate, DefaultMaxAttempts, now, now); err != nil {
+			return 0, err
+		}
+	}
+	return id, nil
 }
 
 type queryRower interface {
@@ -184,7 +194,7 @@ func (s *Store) GetBookmark(ctx context.Context, id int64) (*Bookmark, error) {
 		return nil, err
 	}
 	items := []Bookmark{b}
-	if err := s.loadTags(ctx, items); err != nil {
+	if err := loadTags(ctx, s.db, items); err != nil {
 		return nil, err
 	}
 	return &items[0], nil
@@ -304,10 +314,16 @@ func (s *Store) ListBookmarks(ctx context.Context, p ListParams) (*ListResult, e
 	var args []any
 	if q := strings.TrimSpace(p.Q); q != "" {
 		pat := "%" + escapeLike(q) + "%"
-		conds = append(conds, `(b.title LIKE ? ESCAPE '\' OR b.url LIKE ? ESCAPE '\' OR b.description LIKE ? ESCAPE '\'
+		cond := `b.title LIKE ? ESCAPE '\' OR b.url LIKE ? ESCAPE '\' OR b.description LIKE ? ESCAPE '\'
 			OR EXISTS (SELECT 1 FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id
-				WHERE bt.bookmark_id = b.id AND t.name LIKE ? ESCAPE '\'))`)
+				WHERE bt.bookmark_id = b.id AND t.name LIKE ? ESCAPE '\')`
 		args = append(args, pat, pat, pat, pat)
+		if phrase := snapshotSearchPhrase(q); phrase != "" {
+			cond += ` OR b.id IN (SELECT s.bookmark_id FROM snapshots_fts JOIN snapshots s ON s.id = snapshots_fts.rowid
+				WHERE snapshots_fts MATCH ?)`
+			args = append(args, phrase)
+		}
+		conds = append(conds, "("+cond+")")
 	}
 	if tag := strings.TrimSpace(p.Tag); tag != "" {
 		// tags.name 列是 NOCASE，等号比较不区分大小写。
@@ -354,14 +370,18 @@ func (s *Store) ListBookmarks(ctx context.Context, p ListParams) (*ListResult, e
 	}
 	rows.Close()
 
-	if err := s.loadTags(ctx, res.Items); err != nil {
+	if err := loadTags(ctx, s.db, res.Items); err != nil {
 		return nil, err
 	}
 	return res, nil
 }
 
+type queryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
 // loadTags 用一条 IN 查询给一批书签填上标签，避免逐条查询。
-func (s *Store) loadTags(ctx context.Context, items []Bookmark) error {
+func loadTags(ctx context.Context, q queryer, items []Bookmark) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -372,7 +392,7 @@ func (s *Store) loadTags(ctx context.Context, items []Bookmark) error {
 		args[i] = items[i].ID
 	}
 	ph := strings.TrimSuffix(strings.Repeat("?,", len(items)), ",")
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := q.QueryContext(ctx, `
 		SELECT bt.bookmark_id, t.name FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id
 		WHERE bt.bookmark_id IN (`+ph+`) ORDER BY t.name`, args...)
 	if err != nil {

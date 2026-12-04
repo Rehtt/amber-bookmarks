@@ -168,6 +168,107 @@ func TestSnapshotsCascadeAndDirs(t *testing.T) {
 	}
 }
 
+func TestSnapshotTextSearch(t *testing.T) {
+	s, clk := newClockStore(t)
+	b := newBookmark(t, s, "https://a.example/")
+	insert := func(hash, text string) *Snapshot {
+		t.Helper()
+		in := newSnap(b.ID, hash, "snapshots/1/"+hash)
+		in.Text = text
+		sn, err := s.InsertSnapshot(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sn
+	}
+	old := insert("old", "一段中文正文。\n\tMixedCase old\nsharedword a\"b x:y")
+	clk.Advance(time.Minute)
+	latestMatch := insert("match", "new\n\tsharedword")
+	clk.Advance(time.Minute)
+	insert("current", "unrelated text")
+	clk.Advance(-2 * time.Minute)
+	insert("backdated", "sharedword backdated")
+
+	for _, tt := range []struct {
+		query string
+		match *Snapshot
+		text  string
+	}{
+		{"  中文正  ", old, "中文正"},
+		{"mixedcase", old, "MixedCase"},
+		{"sharedword", latestMatch, "new sharedword"},
+		{`a"b`, old, `a"b`},
+		{"x:y", old, "x:y"},
+		{" 中文 ", nil, ""},
+	} {
+		t.Run(tt.query, func(t *testing.T) {
+			res, err := s.ListBookmarks(ctx, ListParams{Q: tt.query})
+			if err != nil {
+				t.Fatal(err)
+			}
+			snippets, err := s.LatestSnapshotTextSnippets(ctx, []int64{b.ID}, tt.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.match == nil {
+				if res.Total != 0 || len(res.Items) != 0 || len(snippets) != 0 {
+					t.Fatalf("短查询结果 = %+v, 片段 = %+v", res, snippets)
+				}
+				return
+			}
+			if res.Total != 1 || len(res.Items) != 1 || res.Items[0].ID != b.ID {
+				t.Fatalf("搜索结果 = %+v", res)
+			}
+			sn := snippets[b.ID]
+			if sn.SnapshotID != tt.match.ID || sn.CapturedAt != tt.match.CapturedAt || !strings.Contains(sn.Text, tt.text) || strings.ContainsAny(sn.Text, "\n\t") {
+				t.Fatalf("片段 = %+v, 想要版本 %d、时间 %d、包含 %q 的单行文本", sn, tt.match.ID, tt.match.CapturedAt, tt.text)
+			}
+		})
+	}
+}
+
+func TestSnapshotTextIndexSync(t *testing.T) {
+	s := newTestStore(t)
+	b := newBookmark(t, s, "https://a.example/")
+	checkMatch := func(word string, want bool) {
+		t.Helper()
+		res, err := s.ListBookmarks(ctx, ListParams{Q: word})
+		if err != nil || (res.Total > 0) != want || (len(res.Items) > 0) != want {
+			t.Fatalf("搜索 %q = %+v, %v, 想要命中 %t", word, res, err, want)
+		}
+		// 直接查询索引，避免与 snapshots 的 JOIN 掩盖残留索引项。
+		var count int
+		err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM snapshots_fts WHERE snapshots_fts MATCH ?`, word).Scan(&count)
+		if err != nil || (count > 0) != want {
+			t.Fatalf("索引匹配 %q = %d, %v, 想要命中 %t", word, count, err, want)
+		}
+	}
+	first := newSnap(b.ID, "first", "snapshots/1/first")
+	first.Text = "firstonly"
+	sn, err := s.InsertSnapshot(ctx, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := newSnap(b.ID, "second", "snapshots/1/second")
+	second.Text = "secondonly"
+	if _, err := s.InsertSnapshot(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	checkMatch(first.Text, true)
+	checkMatch(second.Text, true)
+
+	if _, err := s.DeleteSnapshot(ctx, sn.ID); err != nil {
+		t.Fatal(err)
+	}
+	checkMatch(first.Text, false)
+	checkMatch(second.Text, true)
+
+	if err := s.DeleteBookmark(ctx, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	checkMatch(second.Text, false)
+}
+
 func TestMarkCheckedAndFailed(t *testing.T) {
 	s, clk := newClockStore(t)
 	b := newBookmark(t, s, "https://a.example/")

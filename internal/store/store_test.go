@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -137,6 +139,48 @@ func TestMigrateFailureRollsBack(t *testing.T) {
 	}
 	if _, err := s.db.Exec(`SELECT * FROM ok_table`); err == nil {
 		t.Error("失败的迁移不应留下部分结果")
+	}
+}
+
+func TestMigrateSnapshotFTS(t *testing.T) {
+	dir := t.TempDir()
+	u := url.URL{Scheme: "file", Path: filepath.Join(dir, "bookmark.db"), RawQuery: dsnQuery}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	migs, err := loadMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(ctx, db, dir, migs[:2], time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	oldStore := &Store{db: db, dir: dir, now: time.Now}
+	b := newBookmark(t, oldStore, "https://old.example/")
+	in := newSnap(b.ID, "old", "snapshots/1/old")
+	in.Text = "迁移前保存的快照正文"
+	sn, err := oldStore.InsertSnapshot(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	res, err := s.ListBookmarks(ctx, ListParams{Q: "快照正文"})
+	if err != nil || res.Total != 1 || len(res.Items) != 1 || res.Items[0].ID != b.ID {
+		t.Fatalf("迁移后搜索旧正文 = %+v, %v", res, err)
+	}
+	snippets, err := s.LatestSnapshotTextSnippets(ctx, []int64{b.ID}, "快照正文")
+	if err != nil || snippets[b.ID].SnapshotID != sn.ID || !strings.Contains(snippets[b.ID].Text, "快照正文") {
+		t.Fatalf("迁移后旧快照片段 = %+v, %v", snippets, err)
 	}
 }
 

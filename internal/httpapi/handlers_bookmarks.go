@@ -27,6 +27,9 @@ type bookmarkJSON struct {
 	ActiveSummaryStatus     string   `json:"active_summary_status,omitempty"`
 	ActiveSummaryRunAt      int64    `json:"active_summary_run_at,omitempty"`
 	SummarySnippet          string   `json:"summary_snippet,omitempty"`
+	TextSnippet             string   `json:"text_snippet,omitempty"`
+	TextSnippetSnapshotID   int64    `json:"text_snippet_snapshot_id,omitempty"`
+	TextSnippetCapturedAt   *int64   `json:"text_snippet_captured_at,omitempty"`
 	ID                      int64    `json:"id"`
 	URL                     string   `json:"url"`
 	Title                   string   `json:"title"`
@@ -269,7 +272,12 @@ func (s *server) handleListBookmarks(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
-	snippets, err := s.store.LatestSummaryContents(r.Context(), ids)
+	summarySnippets, err := s.store.LatestSummaryContents(r.Context(), ids)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	textSnippets, err := s.store.LatestSnapshotTextSnippets(r.Context(), ids, p.Q)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -278,7 +286,12 @@ func (s *server) handleListBookmarks(w http.ResponseWriter, r *http.Request) {
 	for i, b := range res.Items {
 		items[i] = toBookmarkJSON(b)
 		items[i].LatestSnapshotID = latest[b.ID]
-		items[i].SummarySnippet = summarySnippet(snippets[b.ID])
+		items[i].SummarySnippet = summarySnippet(summarySnippets[b.ID])
+		if snippet, ok := textSnippets[b.ID]; ok {
+			items[i].TextSnippet = snippet.Text
+			items[i].TextSnippetSnapshotID = snippet.SnapshotID
+			items[i].TextSnippetCapturedAt = &snippet.CapturedAt
+		}
 		items[i].ActiveSummaryStatus = activeSummary[b.ID].Status
 		items[i].ActiveSummaryRunAt = activeSummary[b.ID].RunAt
 		items[i].ActiveJobStatus = active[b.ID].Status

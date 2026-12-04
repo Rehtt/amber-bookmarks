@@ -253,6 +253,62 @@ func (s *Store) SnapshotText(ctx context.Context, id int64) (string, error) {
 	return text, err
 }
 
+// snapshotSearchPhrase 将已去掉首尾空白的搜索词作为 FTS5 字面短语。
+func snapshotSearchPhrase(q string) string {
+	// trigram 至少需要 3 个字符，FTS5 的查询解析器会在 NUL 处截断短语。
+	if utf8.RuneCountInString(q) < 3 || strings.ContainsRune(q, 0) {
+		return ""
+	}
+	return `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
+}
+
+// SnapshotTextSnippet 是搜索命中的正文片段及其版本信息。
+type SnapshotTextSnippet struct {
+	Text       string
+	SnapshotID int64
+	CapturedAt int64
+}
+
+// LatestSnapshotTextSnippets 为当前页书签返回各自最新的正文命中片段。
+func (s *Store) LatestSnapshotTextSnippets(ctx context.Context, bookmarkIDs []int64, q string) (map[int64]SnapshotTextSnippet, error) {
+	phrase := snapshotSearchPhrase(strings.TrimSpace(q))
+	if len(bookmarkIDs) == 0 || phrase == "" {
+		return nil, nil
+	}
+	args := make([]any, 1, len(bookmarkIDs)+1)
+	args[0] = phrase
+	for _, id := range bookmarkIDs {
+		args = append(args, id)
+	}
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(bookmarkIDs)), ",")
+	// 先按抓取时间选中版本，再按 rowid 提取片段，避免加载其他命中版本的正文。
+	rows, err := s.db.QueryContext(ctx, `
+		WITH ranked AS (
+			SELECT s.bookmark_id, s.id, s.captured_at,
+				ROW_NUMBER() OVER (PARTITION BY s.bookmark_id ORDER BY s.captured_at DESC, s.id DESC) AS rn
+			FROM snapshots_fts JOIN snapshots s ON s.id = snapshots_fts.rowid
+			WHERE snapshots_fts MATCH ?1 AND s.bookmark_id IN (`+ph+`)
+		)
+		SELECT bookmark_id, id, captured_at, snippet(snapshots_fts, 0, '', '', '…', 16)
+		FROM ranked CROSS JOIN snapshots_fts
+		WHERE rn = 1 AND snapshots_fts.rowid = ranked.id AND snapshots_fts MATCH ?1`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]SnapshotTextSnippet)
+	for rows.Next() {
+		var id int64
+		var snippet SnapshotTextSnippet
+		if err := rows.Scan(&id, &snippet.SnapshotID, &snippet.CapturedAt, &snippet.Text); err != nil {
+			return nil, err
+		}
+		snippet.Text = strings.Join(strings.Fields(snippet.Text), " ")
+		out[id] = snippet
+	}
+	return out, rows.Err()
+}
+
 // DeleteSnapshot 删除一个版本，返回它的目录（相对数据目录），由调用方删除文件。
 func (s *Store) DeleteSnapshot(ctx context.Context, id int64) (dir string, err error) {
 	err = s.db.QueryRowContext(ctx, `DELETE FROM snapshots WHERE id = ? RETURNING dir`, id).Scan(&dir)

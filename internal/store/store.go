@@ -80,4 +80,7 @@ func (s *Store) Close() error { return s.db.Close() }
 // SetClock 替换时钟，供测试使用。
 func (s *Store) SetClock(now func() time.Time) { s.now = now }
 
-func (s *Store) unix() int64 { return s.now().Unix() }
+// Now 返回存储和任务使用的当前时间。
+func (s *Store) Now() time.Time { return s.now() }
+
+func (s *Store) unix() int64 { return s.Now().Unix() }

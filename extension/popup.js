@@ -1,4 +1,4 @@
-import { apiRequest, lookupBookmark, readPage } from "./common.js";
+import { apiRequest, hostPermissionPattern, lookupBookmark, readPage } from "./common.js";
 
 const form = document.querySelector("#bookmark-form");
 const fields = document.querySelector("#fields");
@@ -7,10 +7,18 @@ const description = document.querySelector("#description");
 const tags = document.querySelector("#tags");
 const suggestions = document.querySelector("#tag-suggestions");
 const mode = document.querySelector("#snapshot-mode");
+const extensionCapture = mode.querySelector('[value="extension"]');
 const noSnapshot = mode.querySelector('[value="none"]');
+const cookieOption = document.querySelector("#cookie-option");
+const sendCookies = document.querySelector("#send-cookies");
 const status = document.querySelector("#status");
 const progress = document.querySelector("#progress");
 const recent = document.querySelector("#recent");
+const canCapturePage = Boolean(chrome.pageCapture);
+const defaultMode = canCapturePage ? "extension" : "server";
+
+extensionCapture.hidden = !canCapturePage;
+extensionCapture.disabled = !canCapturePage;
 
 let config;
 let tab;
@@ -25,6 +33,9 @@ function showStatus(message, error = false) {
 
 function updateControls() {
   fields.disabled = saving || Boolean(progress.textContent);
+  const showCookieOption = mode.value === "server";
+  cookieOption.hidden = !showCookieOption;
+  sendCookies.disabled = !showCookieOption;
 }
 
 function showProgress(message) {
@@ -76,7 +87,8 @@ function showExisting(item) {
   document.querySelector("#editor").hidden = true;
   noSnapshot.disabled = true;
   noSnapshot.hidden = true;
-  if (mode.value === "none") mode.value = "extension";
+  if (mode.value === "none") mode.value = defaultMode;
+  updateControls();
   document.querySelector("#save").textContent = "保存快照";
 }
 
@@ -95,7 +107,11 @@ function updateTagSuggestions() {
 
 tags.addEventListener("input", updateTagSuggestions);
 mode.addEventListener("change", () => {
+  updateControls();
   chrome.storage.local.set({ snapshotMode: mode.value }).catch((error) => showStatus(error.message, true));
+});
+sendCookies.addEventListener("change", () => {
+  chrome.storage.local.set({ sendCookies: sendCookies.checked }).catch((error) => showStatus(error.message, true));
 });
 
 async function fillDraft() {
@@ -125,6 +141,8 @@ async function loadTags() {
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (fields.disabled) return;
+  const snapshotMode = mode.value;
+  const withCookies = snapshotMode === "server" && sendCookies.checked;
   const draft = bookmark ? null : {
     title: title.value,
     description: description.value,
@@ -135,10 +153,16 @@ form.addEventListener("submit", async (event) => {
   showStatus("");
   updateControls();
   try {
+    if (withCookies) {
+      // 在 submit 的用户手势内直接发起权限申请。
+      const request = chrome.permissions.request({ origins: [hostPermissionPattern(new URL(tab.url))] });
+      if (!(await request)) throw new Error("未授予访问该网站的权限，无法附带 Cookie");
+    }
     const result = await chrome.runtime.sendMessage({
       type: "saveBookmark",
-      tab: { id: tab.id, windowId: tab.windowId, url: tab.url },
-      mode: mode.value,
+      tab: { id: tab.id, windowId: tab.windowId, url: tab.url, cookieStoreId: tab.cookieStoreId },
+      mode: snapshotMode,
+      withCookies,
       draft,
       bookmark: bookmark ? { id: bookmark.id, url: bookmark.url, title: bookmark.title, tags: bookmark.tags } : null,
     });
@@ -165,7 +189,7 @@ form.addEventListener("submit", async (event) => {
 
 async function init() {
   const [settings, [activeTab], worker] = await Promise.all([
-    chrome.storage.local.get(["server", "token", "snapshotMode", "lastSaveResult"]),
+    chrome.storage.local.get(["server", "token", "snapshotMode", "sendCookies", "lastSaveResult"]),
     chrome.tabs.query({ active: true, currentWindow: true }),
     chrome.runtime.sendMessage({ type: "getSaveProgress" }),
   ]);
@@ -182,7 +206,9 @@ async function init() {
     showStatus("当前页面不支持收藏，请打开 HTTP 或 HTTPS 页面");
     return;
   }
-  if (["extension", "server", "none"].includes(settings.snapshotMode)) mode.value = settings.snapshotMode;
+  mode.value = ["server", "none"].includes(settings.snapshotMode) ? settings.snapshotMode : defaultMode;
+  sendCookies.checked = settings.sendCookies ?? true;
+  updateControls();
   try {
     showExisting(await lookupBookmark(config, tab.url));
   } catch (error) {

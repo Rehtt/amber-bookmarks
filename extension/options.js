@@ -1,4 +1,4 @@
-import { apiRequest } from "./common.js";
+import { apiRequest, hostPermissionPattern } from "./common.js";
 
 const settings = document.querySelector("#settings");
 const serverInput = document.querySelector("#server");
@@ -43,7 +43,7 @@ document.querySelector("#save").addEventListener("click", async (event) => {
   showStatus("正在检查连接…");
   try {
     // 在保存按钮的用户手势内立即发起权限申请。
-    const granted = await chrome.permissions.request({ origins: [`${server}/*`] });
+    const granted = await chrome.permissions.request({ origins: [hostPermissionPattern(url)] });
     if (!granted) throw new Error("未授予访问后端的权限");
     const tags = await apiRequest({ server, token }, "/api/tags");
     if (!Array.isArray(tags?.items)) throw new Error("后端响应格式不正确");

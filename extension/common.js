@@ -39,6 +39,12 @@ export function lookupBookmark(config, url) {
   return apiRequest(config, `/api/bookmarks/lookup?${new URLSearchParams({ url })}`);
 }
 
+export function hostPermissionPattern(url) {
+  // Firefox 的主机权限匹配模式不支持端口。
+  const origin = chrome.runtime.getBrowserInfo ? `${url.protocol}//${url.hostname}` : url.origin;
+  return `${origin}/*`;
+}
+
 // 此函数由 executeScript 注入页面，所用的逻辑必须定义在函数内部。
 export function readPage(maxBodyChars = 0) {
   function truncate(text, limit) {

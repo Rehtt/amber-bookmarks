@@ -2,12 +2,19 @@
   "manifest_version": 3,
   "name": "书签",
   "version": "1.0.0",
-  "minimum_chrome_version": "116",
-  "permissions": ["activeTab", "pageCapture", "scripting", "storage"],
+  "minimum_chrome_version": "121",
+  "permissions": ["activeTab", "pageCapture", "scripting", "storage", "cookies"],
   "optional_host_permissions": ["http://*/*", "https://*/*"],
   "background": {
     "service_worker": "background.js",
+    "scripts": ["background.js"],
     "type": "module"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "bookmark@extension.local",
+      "strict_min_version": "140.0"
+    }
   },
   "action": {
     "default_popup": "popup.html",

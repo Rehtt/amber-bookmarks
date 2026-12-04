@@ -29,7 +29,7 @@ function reportProgress(message) {
   chrome.runtime.sendMessage({ type: "saveProgress", progress }).catch(() => {});
 }
 
-async function save({ tab, mode, draft, bookmark }) {
+async function save({ tab, mode, withCookies, draft, bookmark }) {
   reportProgress(mode === "extension" ? "正在抓取当前页面…" : "正在保存…");
   // 上传等待响应时保持 worker 运行，弹窗关闭后也能记录结果。
   const keepAlive = setInterval(() => chrome.runtime.getPlatformInfo().catch(() => {}), 20_000);
@@ -41,13 +41,16 @@ async function save({ tab, mode, draft, bookmark }) {
 
     // 优先抓取依赖当前标签页的内容，再发送创建书签或上传请求。
     const capture = mode === "extension" ? await capturePage(tab) : null;
+    const captureWithCookies = mode === "server" && withCookies;
+    const cookies = captureWithCookies ? await readCookies(tab) : [];
     const isNew = !bookmark;
     if (isNew) {
       reportProgress("正在保存书签…");
+      if (captureWithCookies) await checkTabUrl(tab);
       bookmark = await apiRequest(config, "/api/bookmarks", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...draft, url: tab.url, snapshot_now: mode === "server" }),
+        body: JSON.stringify({ ...draft, url: tab.url, snapshot_now: mode === "server" && !captureWithCookies }),
       });
     }
 
@@ -76,9 +79,22 @@ async function save({ tab, mode, draft, bookmark }) {
         throw new Error("后端响应格式不正确");
       }
     } else if (mode === "server") {
-      if (!isNew) {
+      if (!isNew || captureWithCookies) {
         reportProgress("正在提交服务器抓取…");
-        await apiRequest(config, `/api/bookmarks/${bookmark.id}/snapshots`, { method: "POST" });
+        const request = { method: "POST" };
+        if (cookies.length) {
+          request.headers = { "Content-Type": "application/json" };
+          request.body = JSON.stringify({ cookies });
+        }
+        if (captureWithCookies) await checkTabUrl(tab);
+        try {
+          await apiRequest(config, `/api/bookmarks/${bookmark.id}/snapshots`, request);
+        } catch (error) {
+          if (error.status === 409 && error.code === "capture_running") {
+            throw new Error("该书签正在抓取，请稍后再试");
+          }
+          throw error;
+        }
       }
       message = "已提交服务器抓取";
     }
@@ -105,6 +121,53 @@ async function save({ tab, mode, draft, bookmark }) {
     reportProgress("");
   }
   return result;
+}
+
+async function checkTabUrl(tab) {
+  const current = await chrome.tabs.get(tab.id).catch(() => null);
+  if (current?.url !== tab.url) throw new Error("页面地址已变化，请重新打开弹窗");
+}
+
+async function readCookies(tab) {
+  let cookies;
+  try {
+    let storeId = tab.cookieStoreId;
+    if (!storeId) {
+      const stores = await chrome.cookies.getAllCookieStores();
+      storeId = stores.find((store) => store.tabIds.includes(tab.id))?.id;
+    }
+    const filter = { url: tab.url };
+    if (storeId) filter.storeId = storeId;
+
+    try {
+      cookies = await chrome.cookies.getAll(filter);
+    } catch (error) {
+      if (!error.message?.includes("firstPartyDomain")) throw error;
+      cookies = await chrome.cookies.getAll({ ...filter, firstPartyDomain: null });
+    }
+  } catch {
+    throw new Error("无法读取当前页面的 Cookie");
+  }
+
+  return cookies.map((cookie) => {
+    let sameSite = "";
+    if (cookie.sameSite === "no_restriction") {
+      sameSite = "none";
+    } else if (cookie.sameSite === "lax" || cookie.sameSite === "strict") {
+      sameSite = cookie.sameSite;
+    }
+    return {
+      name: cookie.name,
+      value: cookie.value,
+      domain: cookie.domain,
+      path: cookie.path,
+      secure: cookie.secure,
+      http_only: cookie.httpOnly,
+      host_only: cookie.hostOnly,
+      same_site: sameSite,
+      expires: cookie.session || cookie.expirationDate == null ? undefined : Math.trunc(cookie.expirationDate),
+    };
+  });
 }
 
 async function capturePage(tab) {

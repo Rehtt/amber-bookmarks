@@ -38,7 +38,7 @@ a { color: var(--accent); cursor: pointer; }
 fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
 label { display: block; margin: 12px 0 4px; font-weight: 600; }
 
-input, textarea, select {
+input:not([type="checkbox"]), textarea, select {
   box-sizing: border-box;
   display: block;
   width: 100%;
@@ -50,6 +50,7 @@ input, textarea, select {
   font: inherit;
 }
 
+input[type="checkbox"] { margin: 0 6px 0 0; vertical-align: middle; }
 textarea { resize: vertical; }
 button { font: inherit; cursor: pointer; }
 button[type="submit"] {

@@ -34,6 +34,7 @@ bookmark/
 │   ├── netguard/          # SSRF：IP 策略、拨号检查、本地转发代理
 │   │   └── upstream.go   # 出站代理地址校验、目标检查与上游拨号
 │   └── llm/               # OpenAI 兼容客户端、提示词、截断
+├── extension/             # Chromium MV3 浏览器插件，纯 JS，无构建步骤（第 14 节）
 └── web/
     ├── embed.go           # package web：//go:embed all:dist
     ├── package.json  pnpm-lock.yaml  vite.config.ts  tsconfig.json  index.html
@@ -66,6 +67,12 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INT
 -- 键：admin_username, admin_password_hash, snapshot_interval_minutes(默认 10080=7天),
 --     auto_summarize, llm_base_url, llm_model, llm_api_key, llm_max_input_chars, summary_language,
 --     summary_prompt（空表示用内置默认任务说明）, proxy_url（空表示未配置出站代理）
+
+CREATE TABLE api_tokens (              -- 浏览器插件令牌，迁移 0004
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,       -- sha256(token)，库里不存明文
+  created_at INTEGER NOT NULL, last_used_at INTEGER);
 
 CREATE TABLE sessions (
   token_hash TEXT PRIMARY KEY,           -- sha256(token)，库里不存明文
@@ -102,7 +109,7 @@ CREATE TABLE snapshots (               -- 只存成功且内容有变化的版�
   dir TEXT NOT NULL,                     -- 相对 data 目录，例如 snapshots/12/01J...
   html_size INTEGER NOT NULL, has_mhtml INTEGER NOT NULL,
   text TEXT NOT NULL,                    -- 提取的正文，上限约 200k 字符
-  trigger TEXT NOT NULL,                 -- create / manual / auto
+  trigger TEXT NOT NULL,                 -- create / manual / auto / extension（插件上传，http_status 记 0）
   duration_ms INTEGER NOT NULL);
 CREATE INDEX idx_snapshots_bm_time ON snapshots(bookmark_id, captured_at DESC);
 
@@ -322,7 +329,7 @@ LIMIT 20
 
 - **首次启动**：settings 里没有密码哈希时，生成一次性 setup token（32 字节随机，只在内存中保存），打印到日志，类似 Jupyter 的做法。用户访问 `/setup`，输入 token、用户名和密码完成设置。
 - **setup 的原子性**：检查"还没有密码哈希"和写入用户名、密码哈希必须在同一个事务里，否则并发提交会出现竞态。
-- **重置**：`bookmark passwd --data-dir ...` 子命令从 stdin 读新密码，写入哈希并清空 sessions 表。库里没有 `admin_username` 时（例如全新的库），子命令同时要求输入用户名。
+- **重置**：`bookmark passwd --data-dir ...` 子命令从 stdin 读新密码，写入哈希并清空 sessions 表和 api_tokens 表。库里没有 `admin_username` 时（例如全新的库），子命令同时要求输入用户名。
 - **哈希**：argon2id（`golang.org/x/crypto/argon2`），参数 m=64MiB、t=2、p=1，以 PHC 字符串存储（参数随哈希保存，便于以后调整），用 `subtle.ConstantTimeCompare` 比较。选 argon2id 而不是 bcrypt，是因为 bcrypt 有 72 字节截断问题。
 - **登录限速**：在内存中做全局计数。1 分钟内失败 10 次后返回 429，持续 1 分钟。单用户场景按全局计数即可，不需要按 IP 区分，也就不必处理反向代理的 IP 问题。
   - 已知取舍：服务暴露在公网时，任何人每分钟发 10 次错误密码就能让管理员暂时登录不了。自托管单用户场景接受这一点。
@@ -334,6 +341,13 @@ LIMIT 20
   - Cookie 名为 `bookmark_session`，属性 `HttpOnly; SameSite=Lax; Path=/`，不设 Domain，有效期 30 天，滑动续期（超过 1 天才更新 `last_seen_at`，同时重发 cookie）。
   - `Secure` 默认自动判断：`r.TLS != nil`，或开启 `--trust-proxy` 时 `X-Forwarded-Proto=https`。可以用 `--cookie-secure=true|false` 强制。
   - 修改密码时作废其他所有会话。
+- **插件令牌**：
+  - 格式为 `bmk_` 加 32 字节随机数的 base64url（无填充）。库里只存 sha256，明文只在创建响应里返回一次。
+  - 插件用 `Authorization: Bearer <token>` 调用。`last_used_at` 距上次更新超过 1 分钟才写，避免每个请求都写库。
+  - 请求带 `Authorization` 头时只按令牌鉴权，令牌无效或格式不对返回 401，不回退到 cookie：扩展向已授权主机发出的 fetch 会附带该站 cookie，回退会让令牌接口拿到完整会话权限。不带 `Authorization` 头时按原来的 cookie 会话鉴权。
+  - 令牌只能访问白名单路由（第 9 节标"令牌"的接口），其余 `/api/*` 和全部 `/archive/*` 返回 403 `token_not_allowed`。设置、令牌管理、删除、存档都不对令牌开放，令牌泄露时损失有限。
+  - 带 `Authorization` 头的请求跳过 `CrossOriginProtection`。依据：网页脚本跨源发送带 `Authorization` 头的请求会触发 CORS 预检，服务不返回任何 CORS 头，预检失败，请求发不出去；表单和导航不能设置该头。扩展有主机权限，不受 CORS 限制。不依赖 Chrome 给扩展请求带不带 `Sec-Fetch-Site`。
+  - 网页修改密码不吊销令牌，`passwd` 子命令吊销全部令牌。
 - **CSRF**：使用 Go 1.25 起标准库提供的 `http.CrossOriginProtection`，它依据 `Sec-Fetch-Site` 和 `Origin`/`Host` 拒绝跨源的非安全方法，包括登录和导入请求。各接口按第 9 节校验请求的媒体类型。不需要 CSRF token。
 - **鉴权范围**：
   - 公开：`/api/auth/status`、`/api/auth/login`、`/api/auth/setup`、`/healthz`，以及 SPA 的 index.html 和 `/assets/*`（不含数据）。
@@ -377,21 +391,26 @@ LIMIT 20
 | POST | /api/auth/logout | 登出 |
 | POST | /api/auth/password | 修改密码（需要当前密码） |
 | GET | /api/bookmarks | `?q=&tag=&page=&page_size=&sort=`，q 对标题、URL、描述、标签做 LIKE 匹配。去掉首尾空白后，至少 3 个字符的查询也匹配全部历史快照正文。正文命中时附加 `text_snippet`（单行纯文本）、`text_snippet_snapshot_id`、`text_snippet_captured_at`（Unix 秒），均取自最新的命中版本。每项另带 `summary_snippet`（最新摘要压成一行，约 120 字符加省略号，没有摘要时省略）和 `active_summary_status`、`active_summary_run_at`（进行中的摘要任务，没有时省略，前端据此在摘要生成完成前继续轮询） |
-| POST | /api/bookmarks | `{url, title?, description?, tags[], snapshot_interval_minutes?, snapshot_now=true}`，URL 重复时返回 409 和已有 id |
+| POST | /api/bookmarks | `{url, title?, description?, tags[], snapshot_interval_minutes?, snapshot_now=true}`，URL 重复时返回 409 和已有 id。令牌可用 |
+| GET | /api/bookmarks/lookup | `?url=`，按规范化 URL 查书签，返回书签对象，没有时 404，URL 不合法时 400。令牌可用 |
 | GET | /api/bookmarks/{id} | 详情，含 `latest_snapshot` 和最近的 `latest_job`（无记录时为 null），以及 `latest_summary`（最新一个有摘要的版本的最新摘要，附 `snapshot_captured_at`）和 `latest_summary_job`（最新版本最近的摘要任务），无记录时为 null |
 | PATCH | /api/bookmarks/{id} | 修改字段、标签、间隔 |
 | DELETE | /api/bookmarks/{id} | 删除（级联删除文件） |
 | GET | /api/export | 下载全部书签的 Netscape HTML，文件名为 `bookmarks-YYYYMMDD.html` |
 | POST | /api/import | 上传 Netscape 书签 HTML，`multipart/form-data` 的文件字段为 `file`，可选 `snapshot_now=true`。返回 `{created,merged,skipped,errors:[{url,reason}]}` |
-| POST | /api/bookmarks/{id}/snapshots | 手动抓取，返回 202 和 job |
+| POST | /api/bookmarks/{id}/snapshots | 手动抓取，返回 202 和 job。令牌可用 |
+| POST | /api/bookmarks/{id}/uploads | 上传插件快照，`multipart/form-data`，见第 14 节。返回 200 `{result:"created"|"unchanged", snapshot_id?}`。令牌可用 |
 | GET | /api/bookmarks/{id}/snapshots | `{items:[...]}`，按抓取时间和 ID 倒序，正文单独获取 |
 | POST | /api/bookmarks/{id}/summaries | `{snapshot_id?}`，生成或重新生成摘要，默认最新版本，返回 202 和任务。书签或版本不存在 404，LLM 未配置 409 `llm_not_configured`，没有快照 409 `no_snapshot` |
 | GET | /api/snapshots/{id} | 快照元数据，`summaries`（该版本的摘要，新的在前，无则 `[]`）和 `summary_job`（该版本最近的摘要任务，可为 null） |
 | GET | /api/snapshots/{id}/text | `{text}` |
 | DELETE | /api/snapshots/{id} | 删除单个版本 |
-| GET | /api/tags | 标签及计数 |
+| GET | /api/tags | 标签及计数。令牌可用 |
 | PATCH / DELETE | /api/tags/{id} | 重命名或删除标签 |
 | GET | /api/jobs | `?status=&bookmark_id=&limit=`，最近的任务，新的在前，响应 `{items, truncated}`，`truncated` 为 true 表示实际任务数超过 `limit`、`items` 只是最近的一部分。`status` 取 `queued/running/done/failed`，`limit` 默认 50、上限 200，参数不合法返回 400。每项是任务字段加 `bookmark_title`、`bookmark_url` |
+| GET | /api/tokens | 插件令牌列表 `{items:[{id,name,created_at,last_used_at}]}`，新的在前，不含令牌明文 |
+| POST | /api/tokens | `{name}`，返回 201 `{id,name,created_at,last_used_at:null,token}`，`token` 只在这里出现 |
+| DELETE | /api/tokens/{id} | 吊销，返回 204，不存在 404 |
 | POST | /api/jobs/{id}/retry | 重试失败任务，返回 202 和新任务。该书签已有活跃任务时返回它，失败任务本身不改。任务不存在返回 404，任务不是 `failed` 返回 409 和 `job_not_failed` |
 | GET | /api/settings | 运行时设置：`{snapshot_interval_minutes, min_interval_minutes, max_interval_minutes}`，库里的值损坏时另带 `invalid_stored_value: true`（此时第一项是默认值）。后两项是间隔的合法范围，前端据此校验，不写死。`proxy_url` 为脱敏后的出站代理地址，密码显示为 `xxxxx`，未设置时为空字符串。库里的摘要设置（`auto_summarize`、`llm_max_input_chars`）损坏时 GET 照常返回 200，值用默认，另带 `invalid_llm_settings`（损坏的键名），保存对应字段即可覆盖；损坏期间自动摘要暂停，手动生成返回 409 `llm_settings_invalid`。另带 `auto_summarize`、`llm_base_url`、`llm_model`、`llm_max_input_chars`、`summary_language`、`summary_prompt`、`default_summary_prompt`、`llm_configured`、`has_api_key`、`api_key_last4`（key 太短时不返回）、`api_key_from_env`，以及最大输入字符数的合法范围。完整 key 永远不返回 |
 | PUT | /api/settings | 部分更新，出现的字段才修改，一个都没有返回 400。所有字段先校验后在同一个事务里写入，成功时返回更新后的设置。`snapshot_interval_minutes` 取 0 或范围内的分钟数，不接受 `null`。`proxy_url` 支持 `http`、`https`、`socks5` 和 `socks5h`，可带 `user:pass@`，必须有主机和显式端口，仅允许空路径或 `/`，不接受查询参数或片段。空字符串清除，密码为 `xxxxx` 且用户名与已保存的一致时沿用原密码，校验失败返回 400，保存后立即生效。`llm_api_key` 非空为设置，空字符串为清除；环境变量提供了 key 时再传它返回 400 `api_key_from_env` |
@@ -444,7 +463,7 @@ LIMIT 20
   - `/bookmarks/:id/snapshots/:sid`：查看器。分"页面存档（sandbox iframe）/ 截图 / 正文 / 摘要"四个标签页，可切换上一版或下一版、打开原网址、下载 MHTML。
   - `/tags`：重命名、删除标签。
   - `/jobs`：任务列表，显示任务类型（快照/摘要），按状态筛选，失败的可以重试，有活跃任务时轮询刷新。
-  - `/settings`：快照默认间隔、网络代理、自动摘要开关、LLM 配置和测试、书签导入导出、修改密码。导出通过同源下载链接，导入成功后使书签和标签查询失效，选择立即抓取时也使任务查询失效。
+  - `/settings`：快照默认间隔、网络代理、自动摘要开关、LLM 配置和测试、书签导入导出、插件令牌、修改密码。新建令牌后在页面上显示一次明文并提供复制按钮，离开或刷新后不再显示。导出通过同源下载链接，导入成功后使书签和标签查询失效，选择立即抓取时也使任务查询失效。
 - **主要组件**：`Layout`、`BookmarkCard`、`BookmarkForm`、`TagInput`（基于 `/api/tags` 自动补全）、`SnapshotTimeline`、`ArchiveFrame`（固定 sandbox 属性）、`SummaryPanel`、`JobStatusBadge`、`Pagination`。
 
 ## 11. 配置
@@ -555,6 +574,47 @@ Vite 跑在 5173，`server.proxy` 把 `/api`、`/archive` 和 `/healthz` 转发�
   - 内容：`Dockerfile`、`.dockerignore`、Makefile 的 `image` 目标，见第 12 节。
   - 验证：`make test`、`make lint` 不受影响。`make image CONTAINER=podman` 成功。分别用具名卷和宿主目录挂载启动：`/healthz` 返回 200，日志里有 setup token，完成 setup 和登录，抓取一个中文公网页面成功且截图中文正常，`exec` 进容器运行 `bookmark passwd --data-dir /data` 可用。同一个卷再启动第二个容器时被单实例锁拒绝。
 
+- **阶段 7：浏览器插件**
+  - 内容：迁移 0004 和令牌鉴权、令牌管理接口、`lookup` 和 `uploads` 接口、设置页令牌管理、`extension/`，见第 7、9、14 节。
+  - 验证：单测覆盖令牌鉴权分流（无效令牌不回退 cookie、白名单外 403、带 cookie 的跨站请求仍被拒）、上传的大小与格式校验、去重、URL 已变化时拒绝、书签被删时清理目录、`passwd` 吊销令牌。用真实 Chromium `saveAsMHTML` 生成的样本放进 testdata，验证能转换。在 Chromium 加载解压的插件，对公开页面和需要登录的页面分别执行新建并插件抓取，在查看器里离线查看。
+
+## 14. 浏览器插件
+
+### 插件（`extension/`）
+
+- Manifest V3，纯 JS、HTML、CSS，不引入依赖和构建步骤。文件：`manifest.json`、`background.js`（service worker）、`common.js`（API 请求和注入页面的读取函数）、`popup.html/js`、`options.html/js`、`style.css`、`icons/`、`README.md`（安装说明）。最低 Chrome 116。
+- 权限：`activeTab`、`pageCapture`、`scripting`、`storage`。`optional_host_permissions` 为 `http://*/*` 和 `https://*/*`，选项页保存时用 `chrome.permissions.request` 只申请所填后端的 origin（需要用户手势，所以在保存按钮的点击里调用）。
+- 配置存在 `chrome.storage.local`：`server`（规范化为 origin，不带路径）、`token`、上次选择的快照方式。
+- 选项页保存时调用 `GET /api/tags` 检查连接和令牌。后端是 `http:` 且主机不是 `localhost`、`127.0.0.1`、`[::1]` 时显示明文传输警告。
+- 弹窗打开时调用 `GET /api/bookmarks/lookup`。已收藏时显示书签信息和"保存快照"按钮；未收藏时显示表单。表单的标题、描述用 `chrome.scripting.executeScript` 从页面取，标签用 `/api/tags` 做 `datalist` 补全。
+- 抓取和上传在 `background.js` 里执行，弹窗通过 `chrome.runtime.sendMessage` 发起，关闭弹窗不中断。
+  1. `executeScript` 读 `document.title`、meta description、`document.body.innerText`（按码点截到 200,000 个字符）。
+  2. `chrome.tabs.captureVisibleTab` 截可见区域，JPEG 质量 80。用 `createImageBitmap` 和 `OffscreenCanvas` 缩到宽 384 生成缩略图，JPEG 质量 80。
+  3. `chrome.pageCapture.saveAsMHTML({tabId})` 得到 MHTML。
+  4. 新建书签时 `snapshot_now=false`，再上传；已有书签直接上传。选"服务器抓取"时 `snapshot_now=true`，已有书签调用 `POST /api/bookmarks/{id}/snapshots`。
+- 弹窗显示进度和结果（新版本、内容未变化、失败原因），并提供书签详情页链接 `{server}/bookmarks/{id}`。
+
+### 上传接口
+
+`POST /api/bookmarks/{id}/uploads`，`multipart/form-data`：
+
+| 字段 | 内容 | 上限 |
+|---|---|---|
+| `bookmark_url` | 插件看到的书签 URL，必须与当前书签 URL 完全相同，否则 409 `url_changed` | 8 KiB |
+| `final_url` | 标签页的 URL，只允许 http(s)，作为存档的基准 URL 和 `final_url` | 8 KiB |
+| `title`、`description` | 页面 title 和 meta description，用于补全空字段 | 与书签字段的上限相同，超出时截断 |
+| `inner_text` | 正文提取失败时的兜底 | 1 MiB |
+| `mhtml` | `saveAsMHTML` 的输出 | 160 MiB，主文档 32 MiB（沿用 `ParseMHTML` 的上限） |
+| `screenshot` | JPEG，以 `FF D8 FF` 开头 | 16 MiB |
+| `thumb` | JPEG，以 `FF D8 FF` 开头 | 2 MiB |
+
+- 请求体总上限 200 MiB，超过返回 413。用 `MultipartReader` 逐个读取字段，每个字段单独限长。未知字段或缺少必填字段返回 400。
+- 处理与服务器抓取共用 `ParseMHTML`、`Convert`、`ExtractText`、`ContentHash` 和 `Files.Stage`。正文提取的 HTML 取 MHTML 主文档。MHTML 解析或转换失败返回 422 `invalid_archive`。
+- 一次只处理一个上传（容量为 1 的信号量，按请求 context 等待），避免多个 160 MiB 的 MHTML 同时在内存中。
+- 落盘后调用 `store.SaveUploadedSnapshot`：在一个写事务中确认书签存在且 URL 与 `bookmark_url` 相同，与最新版本比较哈希，按需插入版本（`trigger=extension`，`http_status=0`），补全空的标题和描述，更新检查时间并清空 `last_error`，按设置在同一事务里入队自动摘要。它复用 `CompleteSnapshot` 用到的 `insertVersion` 和 `updateAfterCapture`，但不绑定任务。内容未变化、URL 不一致、书签不存在或事务失败时删除刚提交的目录。
+- 不经过任务队列，所以不出现在任务页。与服务器抓取任务并发时各自按哈希去重，最坏结果是多出一个版本。
+- 书签在上传期间被删除时，事务因书签不存在失败，接口返回 404 并删除目录。删除先删库再删 `snapshots/{id}/`，残留的空目录由启动清理处理。
+
 ## 明确不做
 
-多用户、浏览器扩展、PDF 等非 HTML 内容抓取（明确报错）、版本间可视化 diff、向量检索和 RAG、流式 LLM 输出、配置文件、独立存档域名、数据加密存储、外部队列或 Redis、ORM 或 sqlc、i18n。
+多用户、PDF 等非 HTML 内容抓取（明确报错）、版本间可视化 diff、向量检索和 RAG、流式 LLM 输出、配置文件、独立存档域名、数据加密存储、外部队列或 Redis、ORM 或 sqlc、i18n。

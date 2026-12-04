@@ -35,6 +35,16 @@ describe('api', () => {
     expect(init.headers).toMatchObject({ 'Content-Type': 'application/json' })
   })
 
+  it('直接发送 FormData，由浏览器设置 Content-Type', async () => {
+    const fn = mockFetch(jsonRes(200, {}))
+    const body = new FormData()
+    body.append('file', new Blob(['<!DOCTYPE NETSCAPE-Bookmark-file-1>']), 'bookmarks.html')
+    await api('POST', '/api/import', body)
+    const init = fn.mock.calls[0][1] as RequestInit
+    expect(init.body).toBe(body)
+    expect(new Headers(init.headers).has('Content-Type')).toBe(false)
+  })
+
   it('body 为 null 时也发送（PATCH 里 null 有含义）', async () => {
     const fn = mockFetch(jsonRes(200, {}))
     await api('PATCH', '/api/bookmarks/1', { snapshot_interval_minutes: null })

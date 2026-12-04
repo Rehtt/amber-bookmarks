@@ -9,6 +9,7 @@ import type {
   SnapshotJob,
   SnapshotDetail,
   SettingsPatch,
+  ImportResult,
   LLMTestResult,
   Snapshot,
   BookmarkList,
@@ -123,6 +124,24 @@ export function useCreateBookmark() {
   return useMutation({
     mutationFn: (input: BookmarkInput) => api<Bookmark>('POST', '/api/bookmarks', input),
     onSuccess: invalidate,
+  })
+}
+
+export function useImportBookmarks() {
+  const qc = useQueryClient()
+  const invalidate = useInvalidateData()
+  return useMutation({
+    mutationFn: ({ file, snapshotNow }: { file: File; snapshotNow: boolean }) => {
+      const body = new FormData()
+      body.append('file', file)
+      if (snapshotNow) body.append('snapshot_now', 'true')
+      return api<ImportResult>('POST', '/api/import', body)
+    },
+    onSuccess: (_, { snapshotNow }) => {
+      const refreshData = invalidate()
+      if (!snapshotNow) return refreshData
+      return Promise.all([refreshData, qc.invalidateQueries({ queryKey: qk.jobs })])
+    },
   })
 }
 

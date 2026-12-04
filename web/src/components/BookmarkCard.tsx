@@ -28,6 +28,19 @@ export default function BookmarkCard({ bookmark: b }: { bookmark: Bookmark }) {
         {domain}
       </a>
       {b.description && <p className="mt-2 line-clamp-2 text-sm text-slate-600">{b.description}</p>}
+      {b.text_snippet && (
+        <div className="mt-2">
+          <p className="line-clamp-3 break-words text-sm text-slate-600">{b.text_snippet}</p>
+          {b.text_snippet_snapshot_id !== undefined && b.text_snippet_captured_at !== undefined && (
+            <Link
+              to={`/bookmarks/${b.id}/snapshots/${b.text_snippet_snapshot_id}`}
+              className="mt-1 inline-block text-xs text-blue-700 hover:underline"
+            >
+              正文匹配 · {formatTime(b.text_snippet_captured_at)} 的版本
+            </Link>
+          )}
+        </div>
+      )}
       {b.summary_snippet && (
         <p className="mt-2 line-clamp-3 break-words text-sm text-slate-500" title="摘要">
           {b.summary_snippet}

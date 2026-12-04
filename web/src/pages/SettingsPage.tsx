@@ -1,7 +1,7 @@
 import { useMutation } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { api } from '../api/client'
-import { useSettings, useTestLLM, useUpdateSettings } from '../api/hooks'
+import { useImportBookmarks, useSettings, useTestLLM, useUpdateSettings } from '../api/hooks'
 import type { Settings } from '../api/types'
 import ErrorNotice from '../components/ErrorNotice'
 import IntervalSelect from '../components/IntervalSelect'
@@ -17,6 +17,7 @@ export default function SettingsPage() {
       <ErrorNotice error={settings.error} />
       {settings.data && <IntervalForm settings={settings.data} />}
       {settings.data && <LLMSettingsForm settings={settings.data} />}
+      <BookmarkTransferForm />
       <ChangePasswordForm />
     </div>
   )
@@ -190,6 +191,81 @@ function LLMSettingsForm({ settings }: { settings: Settings }) {
             {test.isPending ? '测试中…' : '测试连接'}
           </button>
         </div>
+      </form>
+    </section>
+  )
+}
+
+function BookmarkTransferForm() {
+  const fileInput = useRef<HTMLInputElement>(null)
+  const [file, setFile] = useState<File | null>(null)
+  const [snapshotNow, setSnapshotNow] = useState(false)
+  const importBookmarks = useImportBookmarks()
+  const fileTooLarge = file !== null && file.size > 16 * 1024 * 1024
+  const result = importBookmarks.data
+
+  return (
+    <section className={card}>
+      <h2 className="mb-4 text-base font-semibold">导入和导出</h2>
+      <a href="/api/export" download className={btnSecondary}>导出书签</a>
+      <form
+        className="mt-4 space-y-4"
+        onSubmit={(e) => {
+          e.preventDefault()
+          if (!file || fileTooLarge || importBookmarks.isPending) return
+          importBookmarks.mutate({ file, snapshotNow }, {
+            onSuccess: () => {
+              if (fileInput.current) fileInput.current.value = ''
+              setFile(null)
+            },
+          })
+        }}
+      >
+        <div>
+          <label htmlFor="import-file" className={label}>书签 HTML 文件</label>
+          <input
+            id="import-file"
+            ref={fileInput}
+            className={input}
+            type="file"
+            accept=".html,.htm,text/html"
+            disabled={importBookmarks.isPending}
+            onChange={(e) => {
+              setFile(e.target.files?.[0] ?? null)
+              importBookmarks.reset()
+            }}
+          />
+        </div>
+        <div>
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={snapshotNow}
+              disabled={importBookmarks.isPending}
+              aria-describedby="import-snapshot-hint"
+              onChange={(e) => setSnapshotNow(e.target.checked)}
+            />
+            立即抓取导入的新书签
+          </label>
+          <p id="import-snapshot-hint" className="mt-1 text-xs text-slate-500">不勾选时按自动更新间隔抓取。</p>
+        </div>
+        <ErrorNotice error={fileTooLarge ? new Error('文件大小不能超过 16 MiB') : importBookmarks.error} />
+        {result && (
+          <div className="space-y-2 text-sm">
+            <p role="status" className="text-green-700">新建 {result.created}、合并 {result.merged}、跳过 {result.skipped}</p>
+            {result.errors.length > 0 && (
+              <ul className="list-disc space-y-1 pl-5 text-slate-600">
+                {result.errors.map(({ url, reason }, index) => (
+                  <li key={index} className="break-all">{url ? `${url}（${reason}）` : reason}</li>
+                ))}
+              </ul>
+            )}
+            {result.skipped > result.errors.length && <p className="text-slate-500">仅显示前 20 条</p>}
+          </div>
+        )}
+        <button type="submit" className={btnPrimary} disabled={!file || fileTooLarge || importBookmarks.isPending}>
+          {importBookmarks.isPending ? '导入中…' : '导入书签'}
+        </button>
       </form>
     </section>
   )

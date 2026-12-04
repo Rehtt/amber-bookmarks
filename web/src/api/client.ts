@@ -36,7 +36,9 @@ function toApiError(status: number, data: unknown): ApiError {
 export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = {}
   const init: RequestInit = { method, headers, credentials: 'same-origin' }
-  if (body !== undefined) {
+  if (body instanceof FormData) {
+    init.body = body
+  } else if (body !== undefined) {
     headers['Content-Type'] = 'application/json'
     init.body = JSON.stringify(body)
   }

@@ -10,6 +10,12 @@ export interface Bookmark {
   active_job_run_at?: number
   active_summary_status?: 'queued' | 'running'
   active_summary_run_at?: number
+  /** 正文命中时返回的单行纯文本片段 */
+  text_snippet?: string
+  /** 正文片段所在的快照版本 ID */
+  text_snippet_snapshot_id?: number
+  /** 正文片段所在版本的抓取时间（Unix 秒） */
+  text_snippet_captured_at?: number
   /** 最新摘要的前约 120 个字符，没有摘要时不出现 */
   summary_snippet?: string
   id: number
@@ -40,6 +46,13 @@ export interface BookmarkInput {
   description: string
   tags: string[]
   snapshot_interval_minutes: number | null
+}
+
+export interface ImportResult {
+  created: number
+  merged: number
+  skipped: number
+  errors: { url: string; reason: string }[]
 }
 
 export interface Tag {

@@ -172,7 +172,7 @@ function SearchBox({ initial, onCommit }: { initial: string; onCommit: (value: s
     <input
       type="search"
       className={`${input} min-w-48 flex-1`}
-      placeholder="搜索标题、URL、描述、标签"
+      placeholder="搜索标题、URL、描述、标签或正文"
       aria-label="搜索书签"
       maxLength={200}
       value={value}

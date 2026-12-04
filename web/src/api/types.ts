@@ -105,7 +105,7 @@ export interface Job {
   bookmark_id: number
   bookmark_title: string
   bookmark_url: string
-  trigger: 'create' | 'manual' | 'auto'
+  trigger: 'create' | 'manual' | 'auto' | 'extension'
   status: JobStatus
   result: 'created' | 'unchanged' | null
   attempts: number

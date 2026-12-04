@@ -17,7 +17,7 @@ const FILTERS: { value: JobStatus | ''; label: string }[] = [
 
 const KINDS: Record<string, string> = { snapshot: '快照', summarize: '摘要' }
 
-const TRIGGERS: Record<Job['trigger'], string> = { create: '创建', manual: '手动', auto: '自动' }
+const TRIGGERS: Record<Job['trigger'], string> = { create: '创建', manual: '手动', auto: '自动', extension: '插件' }
 
 export default function JobsPage() {
   const [status, setStatus] = useState<JobStatus | ''>('')

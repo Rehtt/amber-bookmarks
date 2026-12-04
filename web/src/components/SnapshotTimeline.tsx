@@ -37,6 +37,7 @@ export default function SnapshotTimeline({ bookmark }: { bookmark: BookmarkDetai
             <Link className="flex gap-3 py-2 text-sm text-blue-700 hover:underline" to={`/bookmarks/${bookmark.id}/snapshots/${s.id}`}>
               <time className="shrink-0">{formatTime(s.captured_at)}</time>
               <span className="truncate">{s.page_title || s.final_url}</span>
+              {s.trigger === 'extension' && <span className="shrink-0 text-slate-500">插件</span>}
             </Link>
           </li>
         ))}

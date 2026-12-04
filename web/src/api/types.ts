@@ -66,6 +66,17 @@ export interface RenameTagResult extends Tag {
   merged: boolean
 }
 
+export interface APIToken {
+  id: number
+  name: string
+  created_at: number
+  last_used_at: number | null
+}
+
+export interface CreatedAPIToken extends APIToken {
+  token: string
+}
+
 export type SortKey = 'newest' | 'oldest' | 'title'
 
 export interface Snapshot {
@@ -75,7 +86,7 @@ export interface Snapshot {
   final_url: string
   page_title: string
   has_mhtml: boolean
-  trigger: 'create' | 'manual' | 'auto'
+  trigger: 'create' | 'manual' | 'auto' | 'extension'
 }
 
 export interface SnapshotJob {

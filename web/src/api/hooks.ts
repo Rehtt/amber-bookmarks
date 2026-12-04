@@ -1,11 +1,12 @@
 import { keepPreviousData, QueryClient, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, ApiError } from './client'
+import { api, ApiError, createAPIToken, listAPITokens, revokeAPIToken } from './client'
 import type {
   AuthStatus,
   Bookmark,
   BookmarkInput,
   BookmarkPatch,
   BookmarkDetail,
+  CreatedAPIToken,
   SnapshotJob,
   SnapshotDetail,
   SettingsPatch,
@@ -28,6 +29,7 @@ export const qk = {
   bookmark: (id: number) => ['bookmarks', 'detail', id] as const,
   tags: ['tags'] as const,
   settings: ['settings'] as const,
+  tokens: ['tokens'] as const,
   jobs: ['jobs'] as const,
   jobList: (status: JobStatus | '') => ['jobs', 'list', status] as const,
 }
@@ -237,6 +239,29 @@ export function useUpdateSettings() {
   return useMutation({
     mutationFn: (patch: SettingsPatch) => api<Settings>('PUT', '/api/settings', patch),
     onSuccess: (data) => qc.setQueryData(qk.settings, data),
+  })
+}
+
+export function useAPITokens() {
+  return useQuery({ queryKey: qk.tokens, queryFn: listAPITokens })
+}
+
+export function useCreateAPIToken(onCreated: (data: CreatedAPIToken) => void) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: async (name: string) => {
+      // 明文直接交给页面，不作为 mutation 结果缓存。
+      onCreated(await createAPIToken(name))
+    },
+    onSuccess: () => qc.invalidateQueries({ queryKey: qk.tokens }),
+  })
+}
+
+export function useRevokeAPIToken() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: revokeAPIToken,
+    onSuccess: () => qc.invalidateQueries({ queryKey: qk.tokens }),
   })
 }
 

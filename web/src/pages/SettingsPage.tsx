@@ -1,13 +1,21 @@
 import { useMutation } from '@tanstack/react-query'
 import { useRef, useState } from 'react'
 import { api } from '../api/client'
-import { useImportBookmarks, useSettings, useTestLLM, useUpdateSettings } from '../api/hooks'
-import type { Settings } from '../api/types'
+import {
+  useAPITokens,
+  useCreateAPIToken,
+  useImportBookmarks,
+  useRevokeAPIToken,
+  useSettings,
+  useTestLLM,
+  useUpdateSettings,
+} from '../api/hooks'
+import type { CreatedAPIToken, Settings } from '../api/types'
 import ErrorNotice from '../components/ErrorNotice'
 import IntervalSelect from '../components/IntervalSelect'
-import { intervalError } from '../lib/format'
+import { formatTime, intervalError } from '../lib/format'
 import { invalidSettingLabels, llmFormError, llmFormFrom, llmPatch, llmTestBody, type LLMForm } from '../lib/llmSettings'
-import { btnPrimary, btnSecondary, card, input, label } from '../lib/ui'
+import { btnDanger, btnPrimary, btnSecondary, card, input, label } from '../lib/ui'
 
 export default function SettingsPage() {
   const settings = useSettings()
@@ -19,6 +27,7 @@ export default function SettingsPage() {
       {settings.data && <ProxySettingsForm settings={settings.data} />}
       {settings.data && <LLMSettingsForm settings={settings.data} />}
       <BookmarkTransferForm />
+      <APITokenSettings />
       <ChangePasswordForm />
     </div>
   )
@@ -314,6 +323,125 @@ function BookmarkTransferForm() {
         </button>
       </form>
     </section>
+  )
+}
+
+function APITokenSettings() {
+  const [name, setName] = useState('')
+  const [nameError, setNameError] = useState<Error | null>(null)
+  const [created, setCreated] = useState<CreatedAPIToken | null>(null)
+  const tokens = useAPITokens()
+  const create = useCreateAPIToken(setCreated)
+  const revoke = useRevokeAPIToken()
+
+  return (
+    <section className={card}>
+      <h2 className="mb-1 text-base font-semibold">插件令牌</h2>
+      <p className="mb-4 text-sm text-slate-500">
+        令牌用于浏览器插件，安装方法见仓库的 <code>extension/</code> 目录。
+      </p>
+      <form
+        className="space-y-2"
+        onSubmit={(e) => {
+          e.preventDefault()
+          if (create.isPending) return
+          // 与后端一致，去除 Unicode 空白后按码点计数。
+          const trimmedName = name.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '')
+          if (!trimmedName || [...trimmedName].length > 64) {
+            setNameError(new Error('令牌名称须为 1 到 64 个字符'))
+            return
+          }
+          setNameError(null)
+          create.mutate(trimmedName, { onSuccess: () => setName('') })
+        }}
+      >
+        <label htmlFor="token-name" className={label}>令牌名称</label>
+        <div className="flex gap-2">
+          <input
+            id="token-name"
+            className={`${input} min-w-0`}
+            value={name}
+            disabled={create.isPending}
+            onChange={(e) => {
+              setName(e.target.value)
+              setNameError(null)
+              create.reset()
+            }}
+          />
+          <button type="submit" className={`${btnPrimary} shrink-0`} disabled={create.isPending}>
+            {create.isPending ? '创建中…' : '创建令牌'}
+          </button>
+        </div>
+        <ErrorNotice error={nameError ?? create.error} />
+      </form>
+      {created && <CreatedAPITokenNotice key={created.id} token={created.token} />}
+      <div className="mt-4 space-y-2">
+        <ErrorNotice error={tokens.error} />
+        <ErrorNotice error={revoke.error} />
+        {tokens.isPending && <p className="text-sm text-slate-500">加载中…</p>}
+        {tokens.data?.length === 0 && <p className="text-sm text-slate-500">还没有插件令牌。</p>}
+        {tokens.data && tokens.data.length > 0 && (
+          <ul className="divide-y divide-slate-100">
+            {tokens.data.map((item) => (
+              <li key={item.id} className="flex items-start justify-between gap-3 py-3">
+                <div className="min-w-0">
+                  <p className="break-all text-sm font-medium">{item.name}</p>
+                  <p className="mt-1 text-xs text-slate-500">创建于 {formatTime(item.created_at)}</p>
+                  <p className="text-xs text-slate-500">
+                    {item.last_used_at === null ? '从未使用' : `最近使用于 ${formatTime(item.last_used_at)}`}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className={`${btnDanger} shrink-0`}
+                  disabled={revoke.isPending}
+                  onClick={() => {
+                    if (!window.confirm(`确认吊销令牌“${item.name}”？`)) return
+                    revoke.mutate(item.id, {
+                      onSuccess: () => setCreated((value) => value?.id === item.id ? null : value),
+                    })
+                  }}
+                >
+                  {revoke.isPending && revoke.variables === item.id ? '吊销中…' : '吊销'}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </section>
+  )
+}
+
+function CreatedAPITokenNotice({ token }: { token: string }) {
+  const [copied, setCopied] = useState(false)
+  const [copyError, setCopyError] = useState<Error | null>(null)
+
+  return (
+    <div className="mt-4 space-y-2 rounded-md border border-slate-200 bg-slate-50 p-3">
+      <p role="status" className="text-sm">令牌只显示这一次，请立即复制。</p>
+      <div className="flex items-center gap-2">
+        <code className="min-w-0 flex-1 break-all text-sm select-all">{token}</code>
+        <button
+          type="button"
+          className={`${btnSecondary} shrink-0`}
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(token)
+              setCopied(true)
+              setCopyError(null)
+            } catch {
+              setCopied(false)
+              setCopyError(new Error('复制失败，请手动复制令牌。'))
+            }
+          }}
+        >
+          复制
+        </button>
+      </div>
+      {copied && <p role="status" className="text-sm text-green-700">已复制</p>}
+      <ErrorNotice error={copyError} />
+    </div>
   )
 }
 

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, api, errorMessage, setUnauthorizedHandler } from './client'
+import { ApiError, api, createAPIToken, errorMessage, listAPITokens, revokeAPIToken, setUnauthorizedHandler } from './client'
 
 function mockFetch(res: Response) {
   const fn = vi.fn().mockResolvedValue(res)
@@ -106,6 +106,23 @@ describe('api', () => {
     await expect(api('POST', '/api/bookmarks', {})).rejects.toBeInstanceOf(ApiError)
     expect(onUnauthorized).not.toHaveBeenCalled()
   })
+})
+
+it('列出、创建和吊销插件令牌', async () => {
+  const item = { id: 7, name: '浏览器', created_at: 1_800_000_000, last_used_at: null }
+  const created = { ...item, token: '测试用明文' }
+  const fn = mockFetch(new Response(null, { status: 204 }))
+    .mockResolvedValueOnce(jsonRes(200, { items: [item] }))
+    .mockResolvedValueOnce(jsonRes(201, created))
+
+  await expect(listAPITokens()).resolves.toEqual([item])
+  await expect(createAPIToken(item.name)).resolves.toEqual(created)
+  await expect(revokeAPIToken(item.id)).resolves.toBeUndefined()
+  expect(fn).toHaveBeenNthCalledWith(1, '/api/tokens', expect.objectContaining({ method: 'GET' }))
+  expect(fn).toHaveBeenNthCalledWith(2, '/api/tokens', expect.objectContaining({
+    method: 'POST', body: JSON.stringify({ name: item.name }),
+  }))
+  expect(fn).toHaveBeenNthCalledWith(3, '/api/tokens/7', expect.objectContaining({ method: 'DELETE' }))
 })
 
 describe('errorMessage', () => {

@@ -1,3 +1,5 @@
+import type { APIToken, CreatedAPIToken } from './types'
+
 /** 后端返回的错误：{"error":{"code","message","existing_id?"}} */
 export class ApiError extends Error {
   readonly status: number
@@ -67,6 +69,18 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
     throw toApiError(res.status, data)
   }
   return data as T
+}
+
+export async function listAPITokens(): Promise<APIToken[]> {
+  return (await api<{ items: APIToken[] }>('GET', '/api/tokens')).items
+}
+
+export function createAPIToken(name: string): Promise<CreatedAPIToken> {
+  return api<CreatedAPIToken>('POST', '/api/tokens', { name })
+}
+
+export function revokeAPIToken(id: number): Promise<void> {
+  return api<void>('DELETE', `/api/tokens/${id}`)
 }
 
 export function errorMessage(err: unknown): string {

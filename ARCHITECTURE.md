@@ -32,6 +32,7 @@ bookmark/
 │   ├── jobs/              # 持久化队列 worker 池 + 定时调度器
 │   ├── snapshot/          # 浏览器管理、抓取、MHTML 转单文件 HTML、清洗、正文提取、文件落盘
 │   ├── netguard/          # SSRF：IP 策略、拨号检查、本地转发代理
+│   │   └── upstream.go   # 出站代理地址校验、目标检查与上游拨号
 │   └── llm/               # OpenAI 兼容客户端、提示词、截断
 └── web/
     ├── embed.go           # package web：//go:embed all:dist
@@ -64,7 +65,7 @@ SQLite 使用 `modernc.org/sqlite`。DSN 里每个 pragma 单独写成一个 `_p
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
 -- 键：admin_username, admin_password_hash, snapshot_interval_minutes(默认 10080=7天),
 --     auto_summarize, llm_base_url, llm_model, llm_api_key, llm_max_input_chars, summary_language,
---     summary_prompt（空表示用内置默认任务说明）
+--     summary_prompt（空表示用内置默认任务说明）, proxy_url（空表示未配置出站代理）
 
 CREATE TABLE sessions (
   token_hash TEXT PRIMARY KEY,           -- sha256(token)，库里不存明文
@@ -269,6 +270,7 @@ LIMIT 20
   - 书签详情显示"最新一个有摘要的快照"的最新摘要，并标出来自哪个版本。
   - 历史版本各自显示自己的摘要。
 - **客户端**：手写 `net/http`，约 100 行，对各家兼容实现的适配面比官方 SDK 更宽。调用 `POST {base_url}/chat/completions`，非流式，超时 120 秒，`temperature=0.3`，`max_tokens` 约 800。推理模型（例如 OpenAI 的 o 系列、GPT-5 系列）会拒绝这两项：收到 400 且提供方的错误信息点名了 `max_tokens`、`max_completion_tokens` 或 `temperature` 时，在同一次调用里重发一次，去掉 `temperature`、改用 `max_completion_tokens`，最多两次请求，不缓存判断。另提供"测试连接"接口。
+- **出站代理**：摘要生成和连接测试都使用设置页配置的代理。留空时通过 `http.ProxyFromEnvironment` 沿用 `HTTPS_PROXY` 等环境变量。
 - **提示词组成**：系统消息由可编辑的“任务说明”（`summary_prompt`，空则用内置默认，最多 2000 字符）加代码固定追加的部分组成：语言要求、安全规则、内容被截断时的说明。用户消息是一个 `<page>…</page>` 块，里面依次是标题、URL 和正文：标题和 URL 同样由被抓取的网站控制，所以不放在块外；它们先压成单行（空白序列换成一个空格，防止用换行伪造字段），标题最多 200、URL 最多 500 字符，超出加省略号。块内所有内容里的 `</page>`（不分大小写）替换成 `< /page>`，避免提前闭合。
 - **截断细节**：在末尾 20% 窗口内优先在最后一个 `\n\n` 切，其次最后一个 `\n`，都没有就硬切。
 - **响应处理**：响应最多读 1 MiB，取 `choices[0].message.content` 去首尾空白，最多存 10000 字符。错误信息只含状态码和提供方 `error.message` 的前 200 字符，key 会先被替换成“[已隐藏]”，原始响应体不进日志和 API。
@@ -351,8 +353,9 @@ LIMIT 20
   --force-webrtc-ip-handling-policy=disable_non_proxied_udp
   ```
   - `--proxy-bypass-list=<-loopback>` 让 localhost 也走代理，Chrome 默认会绕过。
-  - 代理用 `net.Dialer.Control` 在真正建立连接时检查目标 IP。检查发生在连接时刻，所以没有 rebinding 的时间差。导航、子资源、XHR、WebSocket（CONNECT）都会经过这一检查。
+  - 导航、子资源、XHR、WebSocket（CONNECT）都会经过本地代理。直连目标时，代理用 `net.Dialer.Control` 在建立连接时检查实际拨号的 IP，因此直连没有 DNS rebinding 的时间差。
   - 代理只限制单条连接的传输量。多个任务共用一个 Chrome 进程和一个代理端口，代理分不清连接属于哪个任务，所以不按任务计量总下载量，总量靠任务总超时（90 秒）和第 3 节的资源大小上限兜住。
+- **出站代理**：未配置上游时，本地代理直连目标。配置上游后，按主机名放行的目标直接连接。对其余目标，本地代理先解析主机名，解析失败或任一地址未通过策略时拦截。地址全部通过检查且其中有地址命中允许名单中的 CIDR 时直连，否则把原始主机名交给上游再次解析。开启 `--allow-private-network` 时跳过上游目标检查。上游代理自身的地址不受 SSRF 策略限制，可以是回环或内网地址。HTTP(S) 上游对明文 HTTP 请求也使用 CONNECT，部分 HTTP 代理会拒绝 CONNECT 到 80 端口。上游 DNS 结果可能与本地不同，也存在 DNS rebinding 风险，因此对上游可达的网络，SSRF 防护是尽力而为。
 - **默认拦截**（用 `netip` 写成显式地址表，每一项都有单测）：
   - IPv4：0.0.0.0/8、127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、169.254.0.0/16（含元数据地址）、100.64.0.0/10（CGNAT）、192.0.0.0/24（IETF 协议保留）、192.0.2.0/24、198.51.100.0/24、203.0.113.0/24（TEST-NET）、192.88.99.0/24（6to4 中继）、198.18.0.0/15、240.0.0.0/4、255.255.255.255、组播 224.0.0.0/4。
   - IPv6：::/128、::1/128、fe80::/10（link-local）、fc00::/7（ULA）、ff00::/8（组播）、64:ff9b::/96（NAT64）、2001::/32（Teredo）、2001:db8::/32（文档示例）、2002::/16（6to4）。
@@ -390,8 +393,8 @@ LIMIT 20
 | PATCH / DELETE | /api/tags/{id} | 重命名或删除标签 |
 | GET | /api/jobs | `?status=&bookmark_id=&limit=`，最近的任务，新的在前，响应 `{items, truncated}`，`truncated` 为 true 表示实际任务数超过 `limit`、`items` 只是最近的一部分。`status` 取 `queued/running/done/failed`，`limit` 默认 50、上限 200，参数不合法返回 400。每项是任务字段加 `bookmark_title`、`bookmark_url` |
 | POST | /api/jobs/{id}/retry | 重试失败任务，返回 202 和新任务。该书签已有活跃任务时返回它，失败任务本身不改。任务不存在返回 404，任务不是 `failed` 返回 409 和 `job_not_failed` |
-| GET | /api/settings | 运行时设置：`{snapshot_interval_minutes, min_interval_minutes, max_interval_minutes}`，库里的值损坏时另带 `invalid_stored_value: true`（此时第一项是默认值）。后两项是间隔的合法范围，前端据此校验，不写死。库里的摘要设置（`auto_summarize`、`llm_max_input_chars`）损坏时 GET 照常返回 200，值用默认，另带 `invalid_llm_settings`（损坏的键名），保存对应字段即可覆盖；损坏期间自动摘要暂停，手动生成返回 409 `llm_settings_invalid`。另带 `auto_summarize`、`llm_base_url`、`llm_model`、`llm_max_input_chars`、`summary_language`、`summary_prompt`、`default_summary_prompt`、`llm_configured`、`has_api_key`、`api_key_last4`（key 太短时不返回）、`api_key_from_env`，以及最大输入字符数的合法范围。完整 key 永远不返回 |
-| PUT | /api/settings | 部分更新，出现的字段才修改，一个都没有返回 400，所有字段先校验后保存，间隔和 LLM 字段在同一个事务里写入。`snapshot_interval_minutes` 取 0 或范围内的分钟数，不接受 `null`。`llm_api_key` 非空为设置，空字符串为清除；环境变量提供了 key 时再传它返回 400 `api_key_from_env` |
+| GET | /api/settings | 运行时设置：`{snapshot_interval_minutes, min_interval_minutes, max_interval_minutes}`，库里的值损坏时另带 `invalid_stored_value: true`（此时第一项是默认值）。后两项是间隔的合法范围，前端据此校验，不写死。`proxy_url` 为脱敏后的出站代理地址，密码显示为 `xxxxx`，未设置时为空字符串。库里的摘要设置（`auto_summarize`、`llm_max_input_chars`）损坏时 GET 照常返回 200，值用默认，另带 `invalid_llm_settings`（损坏的键名），保存对应字段即可覆盖；损坏期间自动摘要暂停，手动生成返回 409 `llm_settings_invalid`。另带 `auto_summarize`、`llm_base_url`、`llm_model`、`llm_max_input_chars`、`summary_language`、`summary_prompt`、`default_summary_prompt`、`llm_configured`、`has_api_key`、`api_key_last4`（key 太短时不返回）、`api_key_from_env`，以及最大输入字符数的合法范围。完整 key 永远不返回 |
+| PUT | /api/settings | 部分更新，出现的字段才修改，一个都没有返回 400。所有字段先校验后在同一个事务里写入，成功时返回更新后的设置。`snapshot_interval_minutes` 取 0 或范围内的分钟数，不接受 `null`。`proxy_url` 支持 `http`、`https`、`socks5` 和 `socks5h`，可带 `user:pass@`，必须有主机和显式端口，仅允许空路径或 `/`，不接受查询参数或片段。空字符串清除，密码为 `xxxxx` 且用户名与已保存的一致时沿用原密码，校验失败返回 400，保存后立即生效。`llm_api_key` 非空为设置，空字符串为清除；环境变量提供了 key 时再传它返回 400 `api_key_from_env` |
 | POST | /api/settings/llm/test | 测试 LLM 连接。body 可选 `{llm_base_url, llm_model, llm_api_key}`，用来测试尚未保存的表单值，缺省取已保存值。始终返回 200：`{ok:true, model, latency_ms}` 或 `{ok:false, message}`（包括 base URL 不合法），message 不含 key；只有请求体本身不合法（JSON 错误、未知字段）返回 400。表单没填 key 时用已保存的 key（或环境变量的 key）测试，所以填了新地址但没保存时，已保存的 key 会发到新地址；系统只有一个管理员，他本来就能改 base URL，所以不算越权 |
 | GET | /archive/{sid}/page.html, screenshot.jpg, thumb.jpg, page.mhtml | 存档文件，需要登录，带第 6 节的响应头 |
 | GET | /healthz | 健康检查 |
@@ -441,7 +444,7 @@ LIMIT 20
   - `/bookmarks/:id/snapshots/:sid`：查看器。分"页面存档（sandbox iframe）/ 截图 / 正文 / 摘要"四个标签页，可切换上一版或下一版、打开原网址、下载 MHTML。
   - `/tags`：重命名、删除标签。
   - `/jobs`：任务列表，显示任务类型（快照/摘要），按状态筛选，失败的可以重试，有活跃任务时轮询刷新。
-  - `/settings`：快照默认间隔、自动摘要开关、LLM 配置和测试、书签导入导出、修改密码。导出通过同源下载链接，导入成功后使书签和标签查询失效，选择立即抓取时也使任务查询失效。
+  - `/settings`：快照默认间隔、网络代理、自动摘要开关、LLM 配置和测试、书签导入导出、修改密码。导出通过同源下载链接，导入成功后使书签和标签查询失效，选择立即抓取时也使任务查询失效。
 - **主要组件**：`Layout`、`BookmarkCard`、`BookmarkForm`、`TagInput`（基于 `/api/tags` 自动补全）、`SnapshotTimeline`、`ArchiveFrame`（固定 sandbox 属性）、`SummaryPanel`、`JobStatusBadge`、`Pagination`。
 
 ## 11. 配置
@@ -463,7 +466,9 @@ LIMIT 20
 | `--user-agent` | | 普通 Chrome UA |
 | | `BOOKMARK_LLM_API_KEY` | 空（只提供环境变量，不提供命令行参数，避免通过 `ps` 或 `/proc/*/cmdline` 泄露） |
 
-**运行时设置**（存在 SQLite 的 settings 表，在 UI 中修改）：全局快照间隔、自动摘要开关、LLM 的 base URL、模型、key、最大输入字符数、摘要语言（默认简体中文）、摘要提示词。
+**运行时设置**（存在 SQLite 的 settings 表，在 UI 中修改）：全局快照间隔、出站代理（`proxy_url`）、自动摘要开关、LLM 的 base URL、模型、key、最大输入字符数、摘要语言（默认简体中文）、摘要提示词。
+
+库里的出站代理地址无效时，服务记录警告并按未配置处理。设置接口仍会脱敏显示能解析出主机的地址，便于修正。
 
 **LLM key 的存放**：key 不能包含控制字符（换行、制表符、NUL 等），否则请求头非法；设置页保存时返回 400，环境变量里有则启动报错退出。
 

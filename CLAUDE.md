@@ -26,6 +26,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 前端单项：`cd web && pnpm typecheck`、`pnpm lint`、`pnpm test`
 - 运行二进制：`bin/bookmark [serve] [--listen ADDR] [--data-dir DIR] [--trust-proxy] [--cookie-secure auto|true|false]`，`bin/bookmark version` 输出版本。
 - 快照浏览器按需启动。使用 `--chrome-path PATH` 指定，或在 PATH 中安装独立 Headless Shell 或系统 Chromium。默认 2 个并发任务，可用 `--snapshot-concurrency N` 调整。仅抓取指定内网站点时可用 `--allowed-hosts HOST,CIDR`。
+- 出站代理在设置页配置。
 - LLM 摘要在设置页配置。API key 也可以用环境变量 `BOOKMARK_LLM_API_KEY` 提供（没有命令行参数），设置后设置页只读。
 - 首次启动时服务在日志里打印一次性 setup token，用它在 `/setup` 页设置用户名和密码。
 - 重置密码：`bin/bookmark passwd --data-dir DIR`。终端里会无回显地读两次密码，管道输入则每行读一个值（库里还没有账号时，第一行是用户名）。重置后所有会话失效。

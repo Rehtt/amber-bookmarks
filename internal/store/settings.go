@@ -143,7 +143,7 @@ func (s *Store) SetupAdmin(ctx context.Context, username, passwordHash string) e
 }
 
 // SetAdminCredentials 写入用户名和密码哈希，并删除除 keepSession 之外的全部会话。
-// keepSession 为空时删除所有会话。
+// keepSession 为空时删除所有会话和插件令牌，供 passwd 重置密码使用。
 func (s *Store) SetAdminCredentials(ctx context.Context, username, passwordHash, keepSession string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -161,6 +161,11 @@ func (s *Store) SetAdminCredentials(ctx context.Context, username, passwordHash,
 	// 会话 token_hash 恒为 64 位十六进制，不会等于空串。
 	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash != ?`, keepSession); err != nil {
 		return err
+	}
+	if keepSession == "" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM api_tokens`); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

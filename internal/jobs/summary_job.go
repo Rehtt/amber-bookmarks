@@ -29,9 +29,9 @@ func LLMConfig(ctx context.Context, st *store.Store, envKey string) (llm.Config,
 	}, s, nil
 }
 
-// autoSummaryEnabled 报告新版本产生后是否要自动入队摘要：开关打开，且 LLM 已配置。
+// AutoSummaryEnabled 报告新版本产生后是否要自动入队摘要：开关打开，且 LLM 已配置。
 // 没有摘要 worker（Summarizer 为 nil）时也不入队，否则任务会一直留在队列里。
-func (r *Runner) autoSummaryEnabled(ctx context.Context) bool {
+func (r *Runner) AutoSummaryEnabled(ctx context.Context) bool {
 	if r.summarizer == nil {
 		return false
 	}

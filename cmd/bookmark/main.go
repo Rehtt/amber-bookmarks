@@ -202,7 +202,7 @@ func serve(cfg config.Config) error {
 	return nil
 }
 
-// passwd 重置管理员密码并让所有会话失效。库里还没有管理员时同时要求输入用户名，等同于完成首次设置。
+// passwd 重置管理员密码，让所有会话和插件令牌失效。库里还没有管理员时同时要求输入用户名，等同于完成首次设置。
 // 标准输入是终端时无回显读取并要求输入两次，否则每行读一个值，便于脚本使用。
 func passwd(cfg config.PasswdConfig, in *os.File, out, errOut io.Writer) error {
 	st, err := store.Open(cfg.DataDir)
@@ -253,7 +253,7 @@ func passwd(cfg config.PasswdConfig, in *os.File, out, errOut io.Writer) error {
 	if err := st.SetAdminCredentials(ctx, username, hash, ""); err != nil {
 		return err
 	}
-	fmt.Fprintf(errOut, "已更新用户 %q 的密码，所有会话已失效。\n", username)
+	fmt.Fprintf(errOut, "已更新用户 %q 的密码，所有会话已失效，插件令牌已吊销。\n", username)
 	return nil
 }
 

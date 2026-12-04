@@ -185,8 +185,16 @@ func findByNormalizedURL(ctx context.Context, q queryRower, normalized string, e
 
 // GetBookmark 返回一条书签，不存在时返回 ErrNotFound。
 func (s *Store) GetBookmark(ctx context.Context, id int64) (*Bookmark, error) {
-	b, err := scanBookmark(s.db.QueryRowContext(ctx,
-		`SELECT `+bookmarkCols+` FROM bookmarks b WHERE b.id = ?`, id))
+	return s.getBookmark(ctx, `b.id = ?`, id)
+}
+
+// GetBookmarkByNormalizedURL 按规范化后的 URL 返回书签，不存在时返回 ErrNotFound。
+func (s *Store) GetBookmarkByNormalizedURL(ctx context.Context, normalized string) (*Bookmark, error) {
+	return s.getBookmark(ctx, `b.normalized_url = ?`, normalized)
+}
+
+func (s *Store) getBookmark(ctx context.Context, condition string, arg any) (*Bookmark, error) {
+	b, err := scanBookmark(s.db.QueryRowContext(ctx, `SELECT `+bookmarkCols+` FROM bookmarks b WHERE `+condition, arg))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}

@@ -10,6 +10,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"bookmark/internal/auth"
+	"bookmark/internal/store"
 )
 
 func TestServeDataDirectoryLock(t *testing.T) {
@@ -61,6 +64,30 @@ func TestServeDataDirectoryLock(t *testing.T) {
 	cmd.Stdin = strings.NewReader("reader\nlock-test-password\n")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("passwd: %v, %s", err, out)
+	}
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	a, err := auth.New(ctx, st, auth.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := a.Login(ctx, "reader", "lock-test-password", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.CreateAPIToken(ctx, "浏览器插件", session.TokenHash); err != nil {
+		t.Fatal(err)
+	}
+	cmd = command("passwd", "--data-dir", dir)
+	cmd.Stdin = strings.NewReader("lock-test-new-password\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("passwd: %v, %s", err, out)
+	}
+	if tokens, err := st.ListAPITokens(ctx); err != nil || len(tokens) != 0 {
+		t.Fatalf("passwd 后的令牌列表 = %+v, %v", tokens, err)
 	}
 	kill()
 	start(dir)

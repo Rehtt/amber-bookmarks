@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 
 	"bookmark/internal/auth"
@@ -47,12 +48,18 @@ type server struct {
 	llmAPIKey          string
 	applyProxy         func(*url.URL)
 	proxyMu            sync.Mutex // 让代理的应用顺序与提交顺序一致
+	uploadSlot         chan struct{}
+	uploadLimit        int64
 }
+
+// tokenRoute 标记注册时明确允许插件令牌访问的路由。
+type tokenRoute struct{ http.Handler }
 
 // New 返回完整的 HTTP handler。ui 是前端构建产物的根文件系统。
 func New(deps Deps, ui fs.FS) http.Handler {
 	s := &server{store: deps.Store, auth: deps.Auth, files: deps.Files, runner: deps.Runner,
-		minIntervalMinutes: deps.MinIntervalMinutes, llm: deps.LLM, llmAPIKey: deps.LLMAPIKey, applyProxy: deps.ApplyProxy}
+		minIntervalMinutes: deps.MinIntervalMinutes, llm: deps.LLM, llmAPIKey: deps.LLMAPIKey, applyProxy: deps.ApplyProxy,
+		uploadSlot: make(chan struct{}, 1), uploadLimit: maxUploadBytes}
 	if s.minIntervalMinutes <= 0 {
 		s.minIntervalMinutes = jobs.DefaultMinIntervalMinutes
 	}
@@ -65,6 +72,17 @@ func New(deps Deps, ui fs.FS) http.Handler {
 	api := func(h http.Handler) http.Handler { return withSecurityHeaders(noStore(h)) }
 	authed := func(h http.HandlerFunc) http.Handler { return api(s.requireAuth(h)) }
 	public := func(h http.HandlerFunc) http.Handler { return api(h) }
+	tokenOK := func(h http.HandlerFunc) http.Handler {
+		sessionOnly := authed(h)
+		return tokenRoute{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// 带 Authorization 的请求已由外层完成令牌鉴权。
+			if _, hasAuthorization := r.Header["Authorization"]; hasAuthorization {
+				h(w, r)
+				return
+			}
+			sessionOnly.ServeHTTP(w, r)
+		})}
+	}
 
 	mux := http.NewServeMux()
 	mux.Handle("GET /healthz", withSecurityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -78,14 +96,16 @@ func New(deps Deps, ui fs.FS) http.Handler {
 	mux.Handle("POST /api/auth/password", authed(s.handleChangePassword))
 
 	mux.Handle("GET /api/bookmarks", authed(s.handleListBookmarks))
-	mux.Handle("POST /api/bookmarks", authed(s.handleCreateBookmark))
+	mux.Handle("POST /api/bookmarks", tokenOK(s.handleCreateBookmark))
+	mux.Handle("GET /api/bookmarks/lookup", tokenOK(s.handleLookupBookmark))
 	mux.Handle("GET /api/bookmarks/{id}", authed(s.handleGetBookmark))
 	mux.Handle("PATCH /api/bookmarks/{id}", authed(s.handleUpdateBookmark))
 	mux.Handle("DELETE /api/bookmarks/{id}", authed(s.handleDeleteBookmark))
 	mux.Handle("GET /api/export", authed(s.handleExportBookmarks))
 	mux.Handle("POST /api/import", authed(s.handleImportBookmarks))
 
-	mux.Handle("POST /api/bookmarks/{id}/snapshots", authed(s.handleCapture))
+	mux.Handle("POST /api/bookmarks/{id}/snapshots", tokenOK(s.handleCapture))
+	mux.Handle("POST /api/bookmarks/{id}/uploads", tokenOK(s.handleUploadSnapshot))
 	mux.Handle("GET /api/bookmarks/{id}/snapshots", authed(s.handleHistory))
 	mux.Handle("GET /api/snapshots/{id}", authed(s.handleSnapshot))
 	mux.Handle("DELETE /api/snapshots/{id}", authed(s.handleDeleteSnapshot))
@@ -101,9 +121,13 @@ func New(deps Deps, ui fs.FS) http.Handler {
 	mux.Handle("POST /api/settings/llm/test", authed(s.handleTestLLM))
 	mux.Handle("POST /api/bookmarks/{id}/summaries", authed(s.handleGenerateSummary))
 
-	mux.Handle("GET /api/tags", authed(s.handleListTags))
+	mux.Handle("GET /api/tags", tokenOK(s.handleListTags))
 	mux.Handle("PATCH /api/tags/{id}", authed(s.handleRenameTag))
 	mux.Handle("DELETE /api/tags/{id}", authed(s.handleDeleteTag))
+
+	mux.Handle("GET /api/tokens", authed(s.handleListAPITokens))
+	mux.Handle("POST /api/tokens", authed(s.handleCreateAPIToken))
+	mux.Handle("DELETE /api/tokens/{id}", authed(s.handleDeleteAPIToken))
 
 	notFound := public(func(w http.ResponseWriter, r *http.Request) { writeAPINotFound(w) })
 	mux.Handle("/api", notFound)
@@ -112,13 +136,37 @@ func New(deps Deps, ui fs.FS) http.Handler {
 	// 方法限制由 SPA handler 自己处理。
 	mux.Handle("/", withSecurityHeaders(newSPAHandler(ui)))
 
-	// 跨源的非安全方法（POST/PATCH/DELETE 等）依据 Sec-Fetch-Site 和 Origin/Host 拒绝，包括登录请求。
-	// 这一层在最外面，对所有路由生效，包括之后的 /archive/*。
+	// 会话和公开请求沿用跨源保护。带 Authorization 的请求只走令牌鉴权。
 	cop := http.NewCrossOriginProtection()
 	cop.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "cross_origin", "跨源请求被拒绝")
 	}))
-	return cop.Handler(mux)
+	sessionRequests := cop.Handler(mux)
+	tokenRequests := api(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := s.auth.AuthenticateAPIToken(r); err != nil {
+			if errors.Is(err, auth.ErrUnauthenticated) {
+				writeError(w, http.StatusUnauthorized, "unauthenticated", "插件令牌无效")
+				return
+			}
+			s.internalError(w, r, err)
+			return
+		}
+		h, pattern := mux.Handler(r)
+		method, _, _ := strings.Cut(pattern, " ")
+		// 只接受显式注册的方法。ServeMux 的隐式 HEAD 和路径重定向不属于白名单。
+		if _, allowed := h.(tokenRoute); !allowed || method != r.Method {
+			writeError(w, http.StatusForbidden, "token_not_allowed", "插件令牌不能访问此接口")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, hasAuthorization := r.Header["Authorization"]; hasAuthorization {
+			tokenRequests.ServeHTTP(w, r)
+			return
+		}
+		sessionRequests.ServeHTTP(w, r)
+	})
 }
 
 func writeAPINotFound(w http.ResponseWriter) {

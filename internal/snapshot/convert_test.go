@@ -3,6 +3,7 @@ package snapshot
 import (
 	"encoding/base64"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 )
@@ -101,6 +102,40 @@ func TestParseMHTMLErrors(t *testing.T) {
 	}
 	if p := a.Lookup("https://example.com/bad.png"); p == nil || !p.Skipped {
 		t.Error("损坏的资源应标记为 Skipped")
+	}
+}
+
+func TestConvertPageCaptureMHTML(t *testing.T) {
+	const captureURL = "http://127.0.0.1:18781/?v=3"
+	// 样本来自 Chromium 158 的 chrome.pageCapture.saveAsMHTML。
+	data, err := os.ReadFile("testdata/pagecapture.mhtml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, err := ParseMHTML(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	converted, err := Convert(archive, captureURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := string(converted)
+	for _, want := range []string{"PLUGIN-MARKER", "JS-DYNAMIC-MARKER", "data:image/svg+xml", "<style>", "rgb(204, 0, 0)"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("转换后的 HTML 应包含 %q\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "<script") {
+		t.Errorf("转换后的 HTML 不应包含脚本\n%s", out)
+	}
+
+	body := ExtractText(string(archive.Main().Data), "", captureURL).Content
+	for _, want := range []string{"PLUGIN-MARKER", "JS-DYNAMIC-MARKER"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("提取的正文应包含 %q，实际 %q", want, body)
+		}
 	}
 }
 

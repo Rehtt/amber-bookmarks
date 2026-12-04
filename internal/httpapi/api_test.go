@@ -32,12 +32,13 @@ const (
 )
 
 type testEnv struct {
-	files *snapshot.Files
-	t     *testing.T
-	srv   *httptest.Server
-	auth  *auth.Service
-	store *store.Store
-	clock *testClock
+	files    *snapshot.Files
+	filesDir string
+	t        *testing.T
+	srv      *httptest.Server
+	auth     *auth.Service
+	store    *store.Store
+	clock    *testClock
 }
 
 type testClock struct {
@@ -76,15 +77,20 @@ func newEnvWith(t *testing.T, extra Deps) *testEnv {
 		t.Fatal(err)
 	}
 	ui := fstest.MapFS{"index.html": {Data: []byte(indexHTML)}}
-	files, err := snapshot.NewFiles(t.TempDir())
+	filesDir := t.TempDir()
+	files, err := snapshot.NewFiles(filesDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	runner := jobs.New(jobs.Options{Store: st, Files: files})
+	runnerOptions := jobs.Options{Store: st, Files: files, LLMAPIKey: extra.LLMAPIKey}
+	if extra.LLM != nil {
+		runnerOptions.Summarizer = extra.LLM
+	}
+	runner := jobs.New(runnerOptions)
 	srv := httptest.NewServer(New(Deps{Store: st, Auth: a, Files: files, Runner: runner, MinIntervalMinutes: extra.MinIntervalMinutes,
 		LLM: extra.LLM, LLMAPIKey: extra.LLMAPIKey, ApplyProxy: extra.ApplyProxy}, ui))
 	t.Cleanup(srv.Close)
-	return &testEnv{t: t, srv: srv, auth: a, store: st, clock: clk, files: files}
+	return &testEnv{t: t, srv: srv, auth: a, store: st, clock: clk, files: files, filesDir: filesDir}
 }
 
 // client 是带 cookie jar 的客户端，模拟一个浏览器。

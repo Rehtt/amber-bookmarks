@@ -10,10 +10,14 @@ import (
 
 // 快照的触发方式。
 const (
-	TriggerCreate = "create"
-	TriggerManual = "manual"
-	TriggerAuto   = "auto"
+	TriggerCreate    = "create"
+	TriggerManual    = "manual"
+	TriggerAuto      = "auto"
+	TriggerExtension = "extension"
 )
+
+// ErrBookmarkURLChanged 表示插件抓取后书签的 URL 已改变。
+var ErrBookmarkURLChanged = errors.New("store: bookmark URL changed")
 
 // Snapshot 是一个已保存的版本，不含正文（正文用 SnapshotText 单独读取）。
 type Snapshot struct {
@@ -45,7 +49,7 @@ type NewSnapshot struct {
 	Text        string
 	Trigger     string
 	DurationMS  int64
-	// EnqueueSummary 为真时，CompleteSnapshot 在保存新版本的同一个事务里入队一个自动摘要任务。
+	// EnqueueSummary 为真时，在保存新版本的同一个事务里入队一个自动摘要任务。
 	// 内容未变化（没有新版本）时不入队。调用方在调用前根据“LLM 已配置且自动摘要开启”决定。
 	EnqueueSummary bool
 }
@@ -148,41 +152,84 @@ func updateAfterCapture(ctx context.Context, tx *sql.Tx, in NewSnapshot, now int
 // created is true only after the transaction referencing the staged files commits.
 func (s *Store) CompleteSnapshot(ctx context.Context, jobID int64, in NewSnapshot) (created bool, err error) {
 	err = s.withRunningAttempt(ctx, jobID, func(tx *sql.Tx, job Job, now int64) error {
-		bid := job.BookmarkID
-		if job.Kind != JobKindSnapshot || bid != in.BookmarkID {
+		if job.Kind != JobKindSnapshot || job.BookmarkID != in.BookmarkID {
 			return ErrNotFound
 		}
-		var hash string
-		err := tx.QueryRowContext(ctx, `SELECT content_hash FROM snapshots WHERE bookmark_id=? ORDER BY captured_at DESC,id DESC LIMIT 1`, bid).Scan(&hash)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		versionID, err := saveCapture(ctx, tx, in, now)
+		if err != nil {
 			return err
 		}
-		created = errors.Is(err, sql.ErrNoRows) || hash != in.ContentHash
+		created = versionID != 0
 		result := ResultUnchanged
 		if created {
-			versionID, err := insertVersion(ctx, tx, in, now)
-			if err != nil {
-				return err
-			}
 			result = ResultCreated
-			if in.EnqueueSummary {
-				// 与版本同一个事务：版本和自动摘要任务要么都在，要么都不在，崩溃也不会丢摘要。
-				// INSERT OR IGNORE：该版本已有活跃摘要任务时不重复（新版本刚插入，实际不会发生，仅作防御）。
-				if _, err = tx.ExecContext(ctx, `
-					INSERT OR IGNORE INTO jobs(kind, bookmark_id, snapshot_id, trigger, status, max_attempts, run_at, created_at)
-					VALUES(?, ?, ?, ?, 'queued', ?, ?, ?)`,
-					JobKindSummarize, bid, versionID, TriggerAuto, DefaultMaxAttempts, now, now); err != nil {
-					return err
-				}
-			}
-		}
-		if err = updateAfterCapture(ctx, tx, in, now, created); err != nil {
-			return err
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE jobs SET status='done', result=?, last_error=NULL, finished_at=? WHERE id=?`, result, now, jobID)
 		return err
 	})
 	return created && err == nil, err
+}
+
+// SaveUploadedSnapshot 检查插件抓取时的书签 URL，再保存快照。内容未变化时返回 0。
+func (s *Store) SaveUploadedSnapshot(ctx context.Context, bookmarkURL string, in NewSnapshot) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	var currentURL string
+	err = tx.QueryRowContext(ctx, `SELECT url FROM bookmarks WHERE id = ?`, in.BookmarkID).Scan(&currentURL)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	if currentURL != bookmarkURL {
+		return 0, ErrBookmarkURLChanged
+	}
+
+	in.Trigger = TriggerExtension
+	in.HTTPStatus = 0
+	id, err := saveCapture(ctx, tx, in, s.unix())
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// saveCapture 与最新版本比较，保存有变化的版本，并更新书签的检查状态。
+func saveCapture(ctx context.Context, tx *sql.Tx, in NewSnapshot, now int64) (int64, error) {
+	var hash string
+	err := tx.QueryRowContext(ctx, `SELECT content_hash FROM snapshots WHERE bookmark_id=? ORDER BY captured_at DESC,id DESC LIMIT 1`, in.BookmarkID).Scan(&hash)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	if err == nil && hash == in.ContentHash {
+		return 0, updateAfterCapture(ctx, tx, in, now, false)
+	}
+
+	id, err := insertVersion(ctx, tx, in, now)
+	if err != nil {
+		return 0, err
+	}
+	if in.EnqueueSummary {
+		// 版本和自动摘要任务在同一个事务里保存。已有活跃任务时不重复入队。
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO jobs(kind, bookmark_id, snapshot_id, trigger, status, max_attempts, run_at, created_at)
+			VALUES(?, ?, ?, ?, 'queued', ?, ?, ?)`,
+			JobKindSummarize, in.BookmarkID, id, TriggerAuto, DefaultMaxAttempts, now, now); err != nil {
+			return 0, err
+		}
+	}
+	if err := updateAfterCapture(ctx, tx, in, now, true); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 // MarkChecked 记录一次成功但内容未变化的检查：更新检查时间并清空 last_error。

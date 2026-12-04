@@ -532,7 +532,7 @@ func TestSummarySettingsBrokenLogsOnlyOnTransition(t *testing.T) {
 	_ = e.st.SetSetting(context.Background(), "llm_max_input_chars", "oops")
 	ctx := context.Background()
 	for range 3 {
-		if e.r.autoSummaryEnabled(ctx) {
+		if e.r.AutoSummaryEnabled(ctx) {
 			t.Fatal("设置损坏时不应自动摘要")
 		}
 	}
@@ -541,7 +541,7 @@ func TestSummarySettingsBrokenLogsOnlyOnTransition(t *testing.T) {
 	}
 	_ = e.st.SetLLMSettings(ctx, store.LLMSettingsUpdate{MaxInputChars: intPtr(5000)})
 	for range 3 {
-		if !e.r.autoSummaryEnabled(ctx) {
+		if !e.r.AutoSummaryEnabled(ctx) {
 			t.Fatal("恢复后应自动摘要")
 		}
 	}

@@ -123,10 +123,25 @@ func (s *server) handleGetBookmark(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, err := s.store.GetBookmark(r.Context(), id)
+	s.writeBookmarkDetail(w, r, b, err)
+}
+
+func (s *server) handleLookupBookmark(w http.ResponseWriter, r *http.Request) {
+	_, normalized, err := store.NormalizeURL(r.URL.Query().Get("url"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	b, err := s.store.GetBookmarkByNormalizedURL(r.Context(), normalized)
+	s.writeBookmarkDetail(w, r, b, err)
+}
+
+func (s *server) writeBookmarkDetail(w http.ResponseWriter, r *http.Request, b *store.Bookmark, err error) {
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return
 	}
+	id := b.ID
 	job, err := s.store.LatestJob(r.Context(), store.JobKindSnapshot, id)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		s.writeStoreError(w, r, err)

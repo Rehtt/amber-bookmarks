@@ -62,7 +62,7 @@ func (r *Runner) runSnapshot(ctx context.Context, job *store.Job) error {
 		Text: text.Content, Trigger: trigger, DurationMS: cap.Duration.Milliseconds(),
 		// 新版本产生的同一个事务里入队自动摘要。设置在事务之前读：它与事务之间的极小竞态最坏是
 		// 多一次或漏一次自动摘要，版本和任务仍然同生同灭。
-		EnqueueSummary: r.autoSummaryEnabled(ctx),
+		EnqueueSummary: r.AutoSummaryEnabled(ctx),
 	})
 	if !created {
 		// 入库失败（包括书签在这期间被删除）：删掉刚提交的目录，不留孤儿。

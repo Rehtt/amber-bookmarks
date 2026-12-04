@@ -51,6 +51,10 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	}
 	var extra json.RawMessage
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "请求体过大")
+			return false
+		}
 		writeError(w, http.StatusBadRequest, "invalid_json", "请求体后面有多余内容")
 		return false
 	}

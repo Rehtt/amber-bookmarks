@@ -84,6 +84,7 @@ export interface Snapshot {
   bookmark_id: number
   captured_at: number
   final_url: string
+  http_status: number
   page_title: string
   has_mhtml: boolean
   trigger: 'create' | 'manual' | 'auto' | 'extension'

@@ -1,9 +1,14 @@
 import { Link } from 'react-router'
-import type { BookmarkDetail } from '../api/types'
+import type { BookmarkDetail, Snapshot } from '../api/types'
 import { useCapture, useHistory } from '../api/hooks'
 import { formatTime } from '../lib/format'
 import { btnSecondary } from '../lib/ui'
 import ErrorNotice from './ErrorNotice'
+
+function captureMethod(snapshot: Snapshot): string {
+  if (snapshot.trigger !== 'extension') return '服务器抓取'
+  return snapshot.http_status === 0 ? '插件抓取' : '服务器抓取 · 登录状态'
+}
 
 export default function SnapshotTimeline({ bookmark }: { bookmark: BookmarkDetail }) {
   const capture = useCapture(bookmark.id)
@@ -37,7 +42,7 @@ export default function SnapshotTimeline({ bookmark }: { bookmark: BookmarkDetai
             <Link className="flex gap-3 py-2 text-sm text-blue-700 hover:underline" to={`/bookmarks/${bookmark.id}/snapshots/${s.id}`}>
               <time className="shrink-0">{formatTime(s.captured_at)}</time>
               <span className="truncate">{s.page_title || s.final_url}</span>
-              {s.trigger === 'extension' && <span className="shrink-0 text-slate-500">插件</span>}
+              <span className="shrink-0 text-slate-500">{captureMethod(s)}</span>
             </Link>
           </li>
         ))}

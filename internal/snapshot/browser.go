@@ -206,7 +206,7 @@ func (b *Browser) checkDocument(d *mainDocument, since time.Time, navErr error) 
 	return d.response, nil
 }
 
-func (b *Browser) Capture(parent context.Context, rawURL string) (_ *Capture, captureErr error) {
+func (b *Browser) Capture(parent context.Context, rawURL string, cookies []Cookie) (_ *Capture, captureErr error) {
 	defer func() {
 		if e, ok := errors.AsType[*cdproto.Error](captureErr); ok && e.Code == oversizedResponse {
 			captureErr = &Error{Msg: e.Message, Err: e}
@@ -247,6 +247,12 @@ func (b *Browser) Capture(parent context.Context, rawURL string) (_ *Capture, ca
 	}
 	if _, err = chromedp.Call(ctx, emulation.SetDeviceMetricsOverride, emulation.SetDeviceMetricsOverrideParams{Width: 1280, Height: 800, DeviceScaleFactor: 1}); err != nil {
 		return nil, err
+	}
+	if len(cookies) > 0 {
+		if err := setCaptureCookies(ctx, cookies); err != nil {
+			e, ok := errors.AsType[*cdproto.Error](err)
+			return nil, &Error{Msg: "无法写入抓取 Cookie", Retryable: !ok || e.Code != -32602}
+		}
 	}
 	nav, stopNav := context.WithTimeout(ctx, 30*time.Second)
 	_, err = chromedp.Run(nav, chromedp.NavigateResponse(rawURL))
@@ -321,6 +327,51 @@ func (b *Browser) Capture(parent context.Context, rawURL string) (_ *Capture, ca
 	}
 	return &Capture{FinalURL: frame.URL + frame.URLFragment, HTTPStatus: int(response.Status), Title: state.Title, Description: state.Description,
 		OuterHTML: state.HTML, InnerText: state.Text, Screenshot: shot, Thumb: thumb, MHTML: mhtml, Duration: time.Since(start)}, nil
+}
+
+// setCaptureCookies 在任务的 target 上执行，写入该 target 所属的独立浏览器上下文。
+func setCaptureCookies(ctx context.Context, cookies []Cookie) error {
+	params := make([]*network.CookieParam, 0, len(cookies))
+	for _, cookie := range cookies {
+		param := &network.CookieParam{
+			Name: cookie.Name, Value: cookie.Value, Path: cookie.Path,
+			Secure: cookie.Secure, HTTPOnly: cookie.HTTPOnly,
+		}
+		domain := cookieHost(strings.TrimPrefix(cookie.Domain, "."))
+		if cookie.HostOnly {
+			scheme := "http"
+			if cookie.Secure {
+				scheme = "https"
+			}
+			if strings.Contains(domain, ":") {
+				domain = "[" + domain + "]"
+			}
+			param.URL = (&url.URL{Scheme: scheme, Host: domain, Path: cookie.Path}).String()
+		} else {
+			param.Domain = "." + domain
+		}
+		switch cookie.SameSite {
+		case "strict":
+			param.SameSite = network.CookieSameSiteStrict
+		case "lax":
+			param.SameSite = network.CookieSameSiteLax
+		case "none":
+			param.SameSite = network.CookieSameSiteNone
+		}
+		if cookie.Expires != nil {
+			// CDP 会省略零值，负数也会被视为会话 Cookie。这些时间已经过期。
+			if *cookie.Expires <= 0 {
+				continue
+			}
+			param.Expires = cdp.TimeSinceEpoch(*cookie.Expires)
+		}
+		params = append(params, param)
+	}
+	if len(params) == 0 {
+		return nil
+	}
+	_, err := chromedp.Call(ctx, network.SetCookies, network.SetCookiesParams{Cookies: params})
+	return err
 }
 
 const scrollPage = `(async()=>{

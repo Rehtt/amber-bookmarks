@@ -27,6 +27,9 @@ const (
 // ErrJobNotFailed 表示只有失败的任务才能重试。
 var ErrJobNotFailed = errors.New("store: 任务不是失败状态")
 
+// ErrCaptureRunning 表示附带 Cookie 的请求遇到了运行中的快照任务。
+var ErrCaptureRunning = errors.New("store: 快照任务正在运行")
+
 // DefaultMaxAttempts 是 1 次执行加 3 次重试。
 const DefaultMaxAttempts = 4
 
@@ -108,6 +111,15 @@ func (s *Store) EnqueueAuto(ctx context.Context, kind string, bookmarkID int64, 
 //
 // 书签不存在时返回 ErrNotFound。
 func (s *Store) EnqueueManual(ctx context.Context, kind string, bookmarkID int64, snapshotID *int64) (*Job, error) {
+	return s.enqueueManual(ctx, kind, bookmarkID, snapshotID, TriggerManual)
+}
+
+// EnqueueExtension 提前执行已有排队任务，或新建插件触发的快照任务。
+func (s *Store) EnqueueExtension(ctx context.Context, bookmarkID int64) (*Job, error) {
+	return s.enqueueManual(ctx, JobKindSnapshot, bookmarkID, nil, TriggerExtension)
+}
+
+func (s *Store) enqueueManual(ctx context.Context, kind string, bookmarkID int64, snapshotID *int64, trigger string) (*Job, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -127,7 +139,7 @@ func (s *Store) EnqueueManual(ctx context.Context, kind string, bookmarkID int64
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE jobs SET run_at = ?, trigger = ?
 		WHERE kind = ? AND bookmark_id = ? AND IFNULL(snapshot_id, 0) = IFNULL(?, 0) AND status = 'queued'`,
-		now, TriggerManual, kind, bookmarkID, snapshotID); err != nil {
+		now, trigger, kind, bookmarkID, snapshotID); err != nil {
 		return nil, err
 	}
 	j, err := scanJob(tx.QueryRowContext(ctx, `
@@ -135,6 +147,9 @@ func (s *Store) EnqueueManual(ctx context.Context, kind string, bookmarkID int64
 		WHERE kind = ? AND bookmark_id = ? AND IFNULL(snapshot_id, 0) = IFNULL(?, 0) AND status IN ('queued','running')`,
 		kind, bookmarkID, snapshotID))
 	if err == nil {
+		if trigger == TriggerExtension && j.Status == JobRunning {
+			return nil, ErrCaptureRunning
+		}
 		return &j, tx.Commit()
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -144,7 +159,7 @@ func (s *Store) EnqueueManual(ctx context.Context, kind string, bookmarkID int64
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO jobs(kind, bookmark_id, snapshot_id, trigger, status, max_attempts, run_at, created_at)
 		VALUES(?, ?, ?, ?, 'queued', ?, ?, ?)`,
-		kind, bookmarkID, snapshotID, TriggerManual, DefaultMaxAttempts, now, now)
+		kind, bookmarkID, snapshotID, trigger, DefaultMaxAttempts, now, now)
 	if err != nil {
 		return nil, err
 	}
@@ -249,6 +264,7 @@ func (s *Store) RequeueJob(ctx context.Context, id int64) error {
 
 // RecoverRunningJobs 在启动时处理上次退出时遗留的 running 任务：
 // 已用完次数的标为 failed，这样每次都把进程拖垮（例如 OOM）的页面不会被无限次恢复；其余放回队列。
+// 插件快照任务立即交给 worker 检查内存里的 Cookie，包括尚未到期的排队任务。
 func (s *Store) RecoverRunningJobs(ctx context.Context) (requeued, failed int64, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -263,6 +279,16 @@ func (s *Store) RecoverRunningJobs(ctx context.Context) (requeued, failed int64,
 		return 0, 0, err
 	}
 	reset, err := stale.RowsAffected()
+	if err != nil {
+		return 0, 0, err
+	}
+	extension, err := tx.ExecContext(ctx, `UPDATE jobs SET status='queued', run_at=?, started_at=NULL,
+		attempts=CASE WHEN status='running' THEN MAX(attempts-1,0) ELSE attempts END
+		WHERE kind='snapshot' AND trigger=? AND (status='running' OR (status='queued' AND run_at>?))`, now, TriggerExtension, now)
+	if err != nil {
+		return 0, 0, err
+	}
+	extensionReady, err := extension.RowsAffected()
 	if err != nil {
 		return 0, 0, err
 	}
@@ -287,7 +313,7 @@ func (s *Store) RecoverRunningJobs(ctx context.Context) (requeued, failed int64,
 	if requeued, err = res.RowsAffected(); err != nil {
 		return 0, 0, err
 	}
-	return requeued + reset, failed, tx.Commit()
+	return requeued + reset + extensionReady, failed, tx.Commit()
 }
 
 // PurgeFinishedJobs 删除 before（Unix 秒）之前结束的 done 和 failed 任务。

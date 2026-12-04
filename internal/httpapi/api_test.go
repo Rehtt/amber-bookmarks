@@ -38,6 +38,7 @@ type testEnv struct {
 	srv      *httptest.Server
 	auth     *auth.Service
 	store    *store.Store
+	runner   *jobs.Runner
 	clock    *testClock
 }
 
@@ -62,6 +63,10 @@ func newEnv(t *testing.T) *testEnv { return newEnvWith(t, Deps{}) }
 
 // newEnvWith 用 extra 里的字段补充默认依赖（Store、Auth、Files、Runner 由它自己创建）。
 func newEnvWith(t *testing.T, extra Deps) *testEnv {
+	return newEnvWithCapturer(t, extra, nil)
+}
+
+func newEnvWithCapturer(t *testing.T, extra Deps, capturer snapshot.Capturer) *testEnv {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "data"))
 	if err != nil {
@@ -82,7 +87,7 @@ func newEnvWith(t *testing.T, extra Deps) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runnerOptions := jobs.Options{Store: st, Files: files, LLMAPIKey: extra.LLMAPIKey}
+	runnerOptions := jobs.Options{Store: st, Files: files, LLMAPIKey: extra.LLMAPIKey, Clock: clk, Capturer: capturer}
 	if extra.LLM != nil {
 		runnerOptions.Summarizer = extra.LLM
 	}
@@ -90,7 +95,7 @@ func newEnvWith(t *testing.T, extra Deps) *testEnv {
 	srv := httptest.NewServer(New(Deps{Store: st, Auth: a, Files: files, Runner: runner, MinIntervalMinutes: extra.MinIntervalMinutes,
 		LLM: extra.LLM, LLMAPIKey: extra.LLMAPIKey, ApplyProxy: extra.ApplyProxy}, ui))
 	t.Cleanup(srv.Close)
-	return &testEnv{t: t, srv: srv, auth: a, store: st, clock: clk, files: files, filesDir: filesDir}
+	return &testEnv{t: t, srv: srv, auth: a, store: st, runner: runner, clock: clk, files: files, filesDir: filesDir}
 }
 
 // client 是带 cookie jar 的客户端，模拟一个浏览器。

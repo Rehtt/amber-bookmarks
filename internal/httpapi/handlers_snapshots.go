@@ -45,7 +45,32 @@ func (s *server) handleCapture(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if hasBody(r) && !decodeJSON(w, r, &struct{}{}) {
+	var req struct {
+		Cookies []snapshot.Cookie `json:"cookies"`
+	}
+	// 300 个 4096 字节的名称和值在 JSON 中可能以 Unicode 转义传输。
+	if hasBody(r) && !decodeJSONLimit(w, r, &req, 8<<20) {
+		return
+	}
+	if len(req.Cookies) > 0 {
+		bookmark, err := s.store.GetBookmark(r.Context(), id)
+		if err != nil {
+			s.writeStoreError(w, r, err)
+			return
+		}
+		if err := snapshot.ValidateCookies(bookmark.URL, req.Cookies); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		j, err := s.runner.EnqueueExtension(r.Context(), id, req.Cookies)
+		switch {
+		case errors.Is(err, store.ErrCaptureRunning):
+			writeError(w, http.StatusConflict, "capture_running", "快照任务正在运行，请稍后再试")
+		case err != nil:
+			s.writeStoreError(w, r, err)
+		default:
+			writeJSON(w, http.StatusAccepted, j)
+		}
 		return
 	}
 	j, err := s.store.EnqueueManual(r.Context(), store.JobKindSnapshot, id, nil)

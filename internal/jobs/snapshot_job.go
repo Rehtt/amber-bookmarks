@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"bookmark/internal/snapshot"
 	"bookmark/internal/store"
@@ -12,7 +13,21 @@ import (
 
 // runSnapshot stages the capture, then commits the bookmark, version and job together.
 func (r *Runner) runSnapshot(ctx context.Context, job *store.Job) error {
-	cap, err := r.capturer.Capture(ctx, job.CaptureURL)
+	var cookies []snapshot.Cookie
+	if job.Trigger == store.TriggerExtension {
+		r.cookiesMu.Lock()
+		entry, ok := r.cookies[job.ID]
+		r.cookiesMu.Unlock()
+		if !ok || entry.bookmarkID != job.BookmarkID {
+			return &snapshot.Error{Msg: "登录状态（Cookie）已丢失，请在插件中重新抓取"}
+		}
+		cookies = entry.cookies
+		// 书签 URL 可能在请求通过校验后被编辑。
+		if err := snapshot.ValidateCookies(job.CaptureURL, cookies); err != nil {
+			return &snapshot.Error{Msg: err.Error()}
+		}
+	}
+	cap, err := r.capturer.Capture(ctx, job.CaptureURL, cookies)
 	if err != nil {
 		return err
 	}
@@ -76,4 +91,25 @@ func (r *Runner) runSnapshot(ctx context.Context, job *store.Job) error {
 	}
 	r.Wake() // 事务里可能入队了摘要任务
 	return nil
+}
+
+func (r *Runner) cleanCaptureCookies(jobID int64) {
+	r.cookiesMu.Lock()
+	defer r.cookiesMu.Unlock()
+	entry, ok := r.cookies[jobID]
+	if !ok {
+		return
+	}
+	// 完成或失败时，如果 URL 已改变，store 会把同一个任务重新排队。
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	job, err := r.st.GetJob(ctx, jobID)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		delete(r.cookies, jobID)
+	case err != nil:
+		slog.Error("检查快照任务状态失败", "job", jobID, "error", err)
+	case job.BookmarkID != entry.bookmarkID || job.Status == store.JobDone || job.Status == store.JobFailed:
+		delete(r.cookies, jobID)
+	}
 }

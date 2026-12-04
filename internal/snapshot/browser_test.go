@@ -79,6 +79,14 @@ func exerciseBrowser(t *testing.T, path string) {
 			fmt.Fprint(w, `<title>Article</title><article><h1>Static article</h1><p>Saved offline.</p></article>`)
 		case "/dynamic":
 			fmt.Fprint(w, `<article id="content"></article><script>setTimeout(()=>content.textContent=document.cookie || 'Dynamic article',100)</script>`)
+		case "/login-required":
+			host, hostErr := r.Cookie("host-session")
+			domain, domainErr := r.Cookie("domain-session")
+			if hostErr == nil && host.Value == "ok" && domainErr == nil && domain.Value == "ok" {
+				fmt.Fprint(w, "<article>LOGGED-IN-MARKER</article>")
+			} else {
+				fmt.Fprint(w, "<article>Please log in</article>")
+			}
 		case "/long":
 			fmt.Fprint(w, `<main style="height:3300px">Long article</main><img id="lazy"><script>
    new IntersectionObserver(([e],observer)=>{if(e.isIntersecting){lazy.src='/image.svg';observer.disconnect()}}).observe(lazy)
@@ -117,7 +125,7 @@ func exerciseBrowser(t *testing.T, path string) {
 	allowed := strings.ReplaceAll(source.URL, "127.0.0.1", "localhost")
 	for _, tc := range []struct{ path, text string }{{"/redirect", "Static article"}, {"/dynamic", "Dynamic article"}, {"/long", "Long article"}} {
 		t.Run(tc.path[1:], func(t *testing.T) {
-			c, err := b.Capture(t.Context(), allowed+tc.path)
+			c, err := b.Capture(t.Context(), allowed+tc.path, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -152,12 +160,30 @@ func exerciseBrowser(t *testing.T, path string) {
 			}
 		})
 	}
+	t.Run("cookies", func(t *testing.T) {
+		cookies := []Cookie{
+			{Name: "host-session", Value: "ok", Domain: "localhost", Path: "/login-required", HostOnly: true, HTTPOnly: true, SameSite: "lax"},
+			{Name: "domain-session", Value: "ok", Domain: ".localhost", Path: "/"},
+		}
+		for _, tc := range []struct {
+			cookies    []Cookie
+			wantMarker bool
+		}{{cookies, true}, {nil, false}} {
+			c, err := b.Capture(t.Context(), allowed+"/login-required", tc.cookies)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.HTTPStatus != 200 || strings.Contains(c.InnerText, "LOGGED-IN-MARKER") != tc.wantMarker {
+				t.Fatalf("status = %d, 登录标记预期为 %t", c.HTTPStatus, tc.wantMarker)
+			}
+		}
+	})
 	for _, tc := range []struct {
 		path, msg string
 		retry     bool
 	}{{"/binary", "内容类型", false}, {"/attachment", "下载", false}, {"/private", "网络策略", false}, {"/404", "404", false}, {"/503", "503", true}} {
 		t.Run(tc.path[1:], func(t *testing.T) {
-			_, err := b.Capture(context.Background(), allowed+tc.path)
+			_, err := b.Capture(context.Background(), allowed+tc.path, nil)
 			if err == nil || Retryable(err) != tc.retry || !strings.Contains(UserMessage(err), tc.msg) {
 				t.Fatalf("error = %v", err)
 			}
@@ -175,7 +201,7 @@ func exerciseBrowser(t *testing.T, path string) {
 		}
 		results := make(chan outcome, 3)
 		for _, route := range []string{"/large-archive", "/large-dom", "/article"} {
-			go func() { c, err := limited.Capture(t.Context(), allowed+route); results <- outcome{route, c, err} }()
+			go func() { c, err := limited.Capture(t.Context(), allowed+route, nil); results <- outcome{route, c, err} }()
 		}
 		for range 3 {
 			got := <-results
@@ -189,7 +215,7 @@ func exerciseBrowser(t *testing.T, path string) {
 		}
 	})
 
-	if _, err := b.Capture(t.Context(), source.URL); err == nil || Retryable(err) || !strings.Contains(UserMessage(err), "网络策略") {
+	if _, err := b.Capture(t.Context(), source.URL, nil); err == nil || Retryable(err) || !strings.Contains(UserMessage(err), "网络策略") {
 		t.Fatalf("loopback: %v", err)
 	}
 }

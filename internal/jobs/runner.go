@@ -93,6 +93,9 @@ type Runner struct {
 	started bool
 	stopped bool
 
+	cookiesMu sync.Mutex
+	cookies   map[int64]captureCookies
+
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 	wg     sync.WaitGroup
@@ -110,6 +113,11 @@ type runningJob struct {
 	cancel     context.CancelCauseFunc
 }
 
+type captureCookies struct {
+	bookmarkID int64
+	cookies    []snapshot.Cookie
+}
+
 // New 创建 Runner，不启动。
 func New(o Options) *Runner {
 	r := &Runner{
@@ -121,6 +129,7 @@ func New(o Options) *Runner {
 		summarizer:  o.Summarizer,
 		llmAPIKey:   o.LLMAPIKey,
 		running:     map[int64]*runningJob{},
+		cookies:     map[int64]captureCookies{},
 	}
 	if r.clock == nil {
 		r.clock = realClock{}
@@ -197,6 +206,19 @@ func (r *Runner) Wake() {
 	}
 }
 
+// EnqueueExtension 发布任务和 Cookie。已经领取任务的 worker 会等到 Cookie 写入后再读取。
+func (r *Runner) EnqueueExtension(ctx context.Context, bookmarkID int64, cookies []snapshot.Cookie) (*store.Job, error) {
+	r.cookiesMu.Lock()
+	defer r.cookiesMu.Unlock()
+	job, err := r.st.EnqueueExtension(ctx, bookmarkID)
+	if err != nil {
+		return nil, err
+	}
+	r.cookies[job.ID] = captureCookies{bookmarkID: bookmarkID, cookies: cookies}
+	r.Wake()
+	return job, nil
+}
+
 // Stop 停止领取新任务，取消运行中的任务（把它们放回队列且不消耗重试次数），等待 worker 退出。
 func (r *Runner) Stop(ctx context.Context) error {
 	r.mu.Lock()
@@ -240,7 +262,17 @@ func (r *Runner) DeleteBookmark(ctx context.Context, id int64) error {
 			return context.Cause(ctx)
 		}
 	}
-	if err := r.st.DeleteBookmark(ctx, id); err != nil {
+	r.cookiesMu.Lock()
+	err := r.st.DeleteBookmark(ctx, id)
+	if err == nil {
+		for jobID, entry := range r.cookies {
+			if entry.bookmarkID == id {
+				delete(r.cookies, jobID)
+			}
+		}
+	}
+	r.cookiesMu.Unlock()
+	if err != nil {
 		return err
 	}
 	// 数据库行已经删掉，文件清理失败不该让这次删除报错；残留目录由启动时的 CleanupOrphans 清理。
@@ -415,6 +447,7 @@ func (r *Runner) run(jobCtx context.Context, job *store.Job) {
 	case store.JobKindSummarize:
 		err = r.safeRunSummarize(jobCtx, job)
 	default:
+		defer r.cleanCaptureCookies(job.ID)
 		err = r.safeRunSnapshot(jobCtx, job)
 	}
 	if err == nil {

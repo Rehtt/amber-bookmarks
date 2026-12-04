@@ -6,6 +6,7 @@ const base: Settings = {
   snapshot_interval_minutes: 10080,
   min_interval_minutes: 60,
   max_interval_minutes: 525600,
+  proxy_url: '',
   auto_summarize: false,
   llm_base_url: 'https://llm.example/v1',
   llm_model: 'm1',

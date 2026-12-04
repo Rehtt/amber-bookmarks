@@ -16,6 +16,7 @@ export default function SettingsPage() {
       <h1 className="text-2xl font-semibold">设置</h1>
       <ErrorNotice error={settings.error} />
       {settings.data && <IntervalForm settings={settings.data} />}
+      {settings.data && <ProxySettingsForm settings={settings.data} />}
       {settings.data && <LLMSettingsForm settings={settings.data} />}
       <BookmarkTransferForm />
       <ChangePasswordForm />
@@ -73,6 +74,51 @@ function IntervalForm({ settings }: { settings: Settings }) {
             已保存
           </p>
         )}
+        <button type="submit" className={btnPrimary} disabled={update.isPending || !changed}>
+          {update.isPending ? '保存中…' : '保存'}
+        </button>
+      </form>
+    </section>
+  )
+}
+
+function ProxySettingsForm({ settings }: { settings: Settings }) {
+  const [proxyURL, setProxyURL] = useState(settings.proxy_url)
+  const update = useUpdateSettings()
+  const changed = proxyURL !== settings.proxy_url
+
+  return (
+    <section className={card}>
+      <h2 className="mb-1 text-base font-semibold">网络代理</h2>
+      <p id="proxy-url-hint" className="mb-4 text-sm text-slate-500">
+        快照抓取和 LLM 请求使用此代理，支持 http、https、socks5 和 socks5h。留空时抓取直连，LLM 沿用环境变量中的代理设置（未配置则直连）。
+      </p>
+      <form
+        className="space-y-4"
+        onSubmit={(e) => {
+          e.preventDefault()
+          if (!changed || update.isPending) return
+          update.mutate({ proxy_url: proxyURL }, { onSuccess: (data) => setProxyURL(data.proxy_url) })
+        }}
+      >
+        <div>
+          <label htmlFor="proxy-url" className={label}>代理地址</label>
+          <input
+            id="proxy-url"
+            className={input}
+            autoComplete="off"
+            aria-describedby="proxy-url-hint"
+            placeholder="socks5://127.0.0.1:1080"
+            value={proxyURL}
+            disabled={update.isPending}
+            onChange={(e) => {
+              setProxyURL(e.target.value)
+              update.reset()
+            }}
+          />
+        </div>
+        <ErrorNotice error={update.error} />
+        {update.isSuccess && !changed && <p role="status" className="text-sm text-green-700">已保存</p>}
         <button type="submit" className={btnPrimary} disabled={update.isPending || !changed}>
           {update.isPending ? '保存中…' : '保存'}
         </button>

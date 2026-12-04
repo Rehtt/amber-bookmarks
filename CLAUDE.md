@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目状态
 
-网络书签项目。已完成阶段 0（骨架）、阶段 1（认证、书签和标签 CRUD、LIKE 搜索、列表和详情页）、阶段 2（手动快照、持久化队列、SSRF 代理和存档查看器）、阶段 3（定时自动更新、设置页和任务页）、阶段 4（LLM 摘要）、阶段 5（Netscape 书签 HTML 导入导出、快照正文全文搜索）、阶段 6（容器镜像）阶段 7（浏览器插件：插件令牌、插件抓取上传，插件在 `extension/`）以及阶段 8（服务器抓取附带 Cookie、插件支持 Firefox）。"每个书签只保留最近 N 个版本"暂缓。各阶段说明见 `ARCHITECTURE.md` 第 13 节。
+网络书签项目。已完成阶段 0（骨架）、阶段 1（认证、书签和标签 CRUD、LIKE 搜索、列表和详情页）、阶段 2（手动快照、持久化队列、SSRF 代理和存档查看器）、阶段 3（定时自动更新、设置页和任务页）、阶段 4（LLM 摘要）、阶段 5（Netscape 书签 HTML 导入导出、快照正文全文搜索）、阶段 6（容器镜像）阶段 7（浏览器插件：插件令牌、插件抓取上传，插件在 `extension/`）阶段 8（服务器抓取附带 Cookie、插件支持 Firefox）以及阶段 9（服务器抓取附带完整登录状态：整站 Cookie、页面存储、User-Agent）。"每个书签只保留最近 N 个版本"暂缓。各阶段说明见 `ARCHITECTURE.md` 第 13 节。
 
 技术栈：后端 Go，前端 React + Vite + Tailwind CSS，前端依赖和构建脚本由 pnpm 管理。
 

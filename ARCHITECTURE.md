@@ -109,7 +109,7 @@ CREATE TABLE snapshots (               -- 只存成功且内容有变化的版�
   dir TEXT NOT NULL,                     -- 相对 data 目录，例如 snapshots/12/01J...
   html_size INTEGER NOT NULL, has_mhtml INTEGER NOT NULL,
   text TEXT NOT NULL,                    -- 提取的正文，上限约 200k 字符
-  trigger TEXT NOT NULL,                 -- create / manual / auto / extension（插件上传，http_status 记 0）
+  trigger TEXT NOT NULL,                 -- create / manual / auto / extension（插件上传时 http_status 记 0；附带 Cookie 的服务器抓取为真实状态码）
   duration_ms INTEGER NOT NULL);
 CREATE INDEX idx_snapshots_bm_time ON snapshots(bookmark_id, captured_at DESC);
 
@@ -129,7 +129,7 @@ CREATE TABLE jobs (
   kind TEXT NOT NULL,                    -- snapshot / summarize
   bookmark_id INTEGER NOT NULL REFERENCES bookmarks(id) ON DELETE CASCADE,
   snapshot_id INTEGER REFERENCES snapshots(id) ON DELETE CASCADE,                   -- summarize 用
-  trigger TEXT NOT NULL,
+  trigger TEXT NOT NULL,                 -- create / manual / auto / extension（插件附带 Cookie 的服务器抓取）
   status TEXT NOT NULL,                  -- queued / running / done / failed
   result TEXT,                           -- created / unchanged / ...
   attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 4,  -- attempts 计执行次数：1 次执行 + 3 次重试
@@ -398,7 +398,7 @@ LIMIT 20
 | DELETE | /api/bookmarks/{id} | 删除（级联删除文件） |
 | GET | /api/export | 下载全部书签的 Netscape HTML，文件名为 `bookmarks-YYYYMMDD.html` |
 | POST | /api/import | 上传 Netscape 书签 HTML，`multipart/form-data` 的文件字段为 `file`，可选 `snapshot_now=true`。返回 `{created,merged,skipped,errors:[{url,reason}]}` |
-| POST | /api/bookmarks/{id}/snapshots | 手动抓取，返回 202 和 job。令牌可用 |
+| POST | /api/bookmarks/{id}/snapshots | 手动抓取，返回 202 和 job。可选 body `{cookies:[...]}`，见第 14 节，此时任务 `trigger=extension`，已有运行中的任务返回 409 `capture_running`。令牌可用 |
 | POST | /api/bookmarks/{id}/uploads | 上传插件快照，`multipart/form-data`，见第 14 节。返回 200 `{result:"created"|"unchanged", snapshot_id?}`。令牌可用 |
 | GET | /api/bookmarks/{id}/snapshots | `{items:[...]}`，按抓取时间和 ID 倒序，正文单独获取 |
 | POST | /api/bookmarks/{id}/summaries | `{snapshot_id?}`，生成或重新生成摘要，默认最新版本，返回 202 和任务。书签或版本不存在 404，LLM 未配置 409 `llm_not_configured`，没有快照 409 `no_snapshot` |
@@ -577,22 +577,45 @@ Vite 跑在 5173，`server.proxy` 把 `/api`、`/archive` 和 `/healthz` 转发�
 - **阶段 7：浏览器插件**
   - 内容：迁移 0004 和令牌鉴权、令牌管理接口、`lookup` 和 `uploads` 接口、设置页令牌管理、`extension/`，见第 7、9、14 节。
   - 验证：单测覆盖令牌鉴权分流（无效令牌不回退 cookie、白名单外 403、带 cookie 的跨站请求仍被拒）、上传的大小与格式校验、去重、URL 已变化时拒绝、书签被删时清理目录、`passwd` 吊销令牌。用真实 Chromium `saveAsMHTML` 生成的样本放进 testdata，验证能转换。在 Chromium 加载解压的插件，对公开页面和需要登录的页面分别执行新建并插件抓取，在查看器里离线查看。
+- **阶段 8：服务器抓取附带 Cookie、Firefox 支持**
+  - 内容：`POST /api/bookmarks/{id}/snapshots` 的 `cookies`、Runner 内存 Cookie、Capturer 注入 Cookie、插件的 Cookie 选项和 Firefox 兼容，见第 14 节。
+  - 验证：单测覆盖 Cookie 校验（数量、大小、域不匹配）、运行中 409、排队中改为 extension、先写内存再入队、Cookie 丢失时不可重试失败、任务结束清理。`make test-chrome` 用需要 Cookie 才返回正文的受控样页验证注入生效，且下一个任务看不到该 Cookie。用容器中的 Firefox ESR 载入插件，对需要登录的本地样页执行服务器抓取附带 Cookie，存档包含登录后的内容。
 
 ## 14. 浏览器插件
 
 ### 插件（`extension/`）
 
-- Manifest V3，纯 JS、HTML、CSS，不引入依赖和构建步骤。文件：`manifest.json`、`background.js`（service worker）、`common.js`（API 请求和注入页面的读取函数）、`popup.html/js`、`options.html/js`、`style.css`、`icons/`、`README.md`（安装说明）。最低 Chrome 116。
-- 权限：`activeTab`、`pageCapture`、`scripting`、`storage`。`optional_host_permissions` 为 `http://*/*` 和 `https://*/*`，选项页保存时用 `chrome.permissions.request` 只申请所填后端的 origin（需要用户手势，所以在保存按钮的点击里调用）。
-- 配置存在 `chrome.storage.local`：`server`（规范化为 origin，不带路径）、`token`、上次选择的快照方式。
+- Manifest V3，纯 JS、HTML、CSS，不引入依赖和构建步骤。文件：`manifest.json`、`background.js`（service worker）、`common.js`（API 请求和注入页面的读取函数）、`popup.html/js`、`options.html/js`、`style.css`、`icons/`、`README.md`（安装说明）。同一份代码同时用于 Chromium 和 Firefox，最低 Chrome 121、Firefox 140（ESR）。
+- Firefox 兼容：
+  - `background` 同时写 `service_worker` 和 `scripts`（Chrome 121 起忽略 `scripts`，Firefox 只认 `scripts`），`type: "module"`。`browser_specific_settings.gecko` 写固定 id 和 `strict_min_version`。
+  - 统一用 `chrome.*` 命名空间（Firefox 也提供）。以 `chrome.pageCapture` 是否存在判断能否插件抓取，不能时隐藏该选项，默认服务器抓取。
+  - Firefox 没有 `pageCapture` 权限，manifest 里的该项会被忽略并给出警告，不影响载入。
+- 权限：`activeTab`、`pageCapture`、`scripting`、`storage`、`cookies`。`optional_host_permissions` 为 `http://*/*` 和 `https://*/*`，选项页保存时用 `chrome.permissions.request` 只申请所填后端的主机权限（需要用户手势，所以在保存按钮的点击里调用）。Firefox 的主机权限匹配模式只写协议和主机名，适用于后端和当前页面的授权。实际请求仍使用原地址及其端口。
+- 配置存在 `chrome.storage.local`：`server`（规范化为 origin，不带路径）、`token`、上次选择的快照方式、是否附带 Cookie。
 - 选项页保存时调用 `GET /api/tags` 检查连接和令牌。后端是 `http:` 且主机不是 `localhost`、`127.0.0.1`、`[::1]` 时显示明文传输警告。
 - 弹窗打开时调用 `GET /api/bookmarks/lookup`。已收藏时显示书签信息和"保存快照"按钮；未收藏时显示表单。表单的标题、描述用 `chrome.scripting.executeScript` 从页面取，标签用 `/api/tags` 做 `datalist` 补全。
 - 抓取和上传在 `background.js` 里执行，弹窗通过 `chrome.runtime.sendMessage` 发起，关闭弹窗不中断。
   1. `executeScript` 读 `document.title`、meta description、`document.body.innerText`（按码点截到 200,000 个字符）。
   2. `chrome.tabs.captureVisibleTab` 截可见区域，JPEG 质量 80。用 `createImageBitmap` 和 `OffscreenCanvas` 缩到宽 384 生成缩略图，JPEG 质量 80。
   3. `chrome.pageCapture.saveAsMHTML({tabId})` 得到 MHTML。
-  4. 新建书签时 `snapshot_now=false`，再上传；已有书签直接上传。选"服务器抓取"时 `snapshot_now=true`，已有书签调用 `POST /api/bookmarks/{id}/snapshots`。
+  4. 新建书签时 `snapshot_now=false`，再上传；已有书签直接上传。选"服务器抓取"且不附带 Cookie 时，新建用 `snapshot_now=true`，已有书签调用 `POST /api/bookmarks/{id}/snapshots`。
+- 服务器抓取附带 Cookie：
+  1. 在弹窗 submit 处理器调用 `event.preventDefault()` 后、任何 `await` 前，同步调用 `chrome.permissions.request` 申请当前页面的主机权限（Firefox 只在用户事件处理器内同步调用时认为有用户手势）。`cookies` API 读取需要该站点的主机权限，`activeTab` 不够。拒绝时报错，不发请求。
+  2. background 用 `chrome.cookies.getAll({url: 标签页 URL, storeId})` 取适用于该网址的 Cookie（含 HttpOnly）。`storeId` 取标签页所在的 Cookie 存储：Firefox 用 `tab.cookieStoreId`（容器标签页、隐私窗口各自独立），Chrome 用 `chrome.cookies.getAllCookieStores()` 找包含该 tab 的存储。Firefox 开启第一方隔离时需带 `firstPartyDomain`，按需处理。
+  3. 新建书签用 `snapshot_now=false`，然后 `POST /api/bookmarks/{id}/snapshots`，body 为 `{"cookies":[...]}`。
 - 弹窗显示进度和结果（新版本、内容未变化、失败原因），并提供书签详情页链接 `{server}/bookmarks/{id}`。
+
+### 服务器抓取附带 Cookie
+
+`POST /api/bookmarks/{id}/snapshots` 可选 body `{"cookies":[{name,value,domain,path,secure,http_only,same_site,expires,host_only}]}`。不带 body 或 `cookies` 为空时行为与原来一致。
+
+- 校验：最多 300 个，每个 `name`+`value` 不超过 4096 字节，名称和值不能含控制字符、`;`。`same_site` 取 `strict`、`lax`、`none` 或空（插件把 `no_restriction` 映射为 `none`，`unspecified` 映射为空）。`domain` 去掉前导点后必须与书签 URL 的主机相同或是它的上级域（domain-match），否则 400。`expires` 为整数 Unix 秒（插件对 `expirationDate` 取整），缺省为会话 Cookie。
+- 写入浏览器的映射：`host_only=true` 的 Cookie 用 CDP CookieParam 的 `url` 设置（`secure` 时为 `https://{domain}{path}`，否则 `http://`），不传 `domain`。否则会变成域 Cookie，`__Host-` 前缀的 Cookie 会被 Chrome 拒绝。`host_only=false` 时传 `domain`（带前导点）。其余字段照搬，`same_site` 映射为 `Strict`/`Lax`/`None`。
+- 入队：以 `trigger=extension` 手动入队（与 `EnqueueManual` 相同的 upsert，但触发方式写 `extension`）。已有 `running` 任务时返回 409 `capture_running`，不修改任何东西（包括内存里的 Cookie）。已有 `queued` 任务时把它改成 `extension` 并立即执行，返回原来的 job id。
+- Cookie 存放：`jobs.Runner` 内存中 `map[jobID]{bookmarkID, cookies}`，由一把互斥锁保护。入队方法由 Runner 提供：在这把锁内完成"入队 → 得到 job id → 写入 map（覆盖同 id 的旧值）"。worker 领到 `trigger=extension` 的任务后也在这把锁内读取，所以即使领取发生在提交和写入之间，也会等写入完成。任务进入最终状态（done 或最终失败）时按 job id 删除，书签删除时按 bookmarkID 删除。重试期间保留。按 job id 存，旧任务的清理不会删掉同一书签新任务的 Cookie。
+- 执行：worker 领到 `trigger=extension` 的快照任务时按 job id 取出 Cookie。取不到（服务重启丢失）时直接记为不可重试失败，`last_error` 为"登录状态（Cookie）已丢失，请在插件中重新抓取"。取到时传给 `Capturer`，在任务独立的浏览器上下文中导航前用 CDP `Storage.setCookies`（带 `browserContextId`）或在目标里 `Network.setCookies` 写入。上下文关闭时 Cookie 随之销毁，不进入其他任务。
+- 不记录 Cookie 内容：日志、错误信息、任务表都不出现 Cookie 的名称以外的值。
+- 快照版本的 `trigger` 沿用任务的 `extension`，`http_status` 为真实状态码。SSRF 策略不变。
 
 ### 上传接口
 

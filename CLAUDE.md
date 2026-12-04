@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目状态
 
-网络书签项目。已完成阶段 0（骨架）、阶段 1（认证、书签和标签 CRUD、LIKE 搜索、列表和详情页）、阶段 2（手动快照、持久化队列、SSRF 代理和存档查看器）、阶段 3（定时自动更新、设置页和任务页）、阶段 4（LLM 摘要）、阶段 5（Netscape 书签 HTML 导入导出、快照正文全文搜索）、阶段 6（容器镜像）以及阶段 7（浏览器插件：插件令牌、插件抓取上传，插件在 `extension/`）。"每个书签只保留最近 N 个版本"暂缓。各阶段说明见 `ARCHITECTURE.md` 第 13 节。
+网络书签项目。已完成阶段 0（骨架）、阶段 1（认证、书签和标签 CRUD、LIKE 搜索、列表和详情页）、阶段 2（手动快照、持久化队列、SSRF 代理和存档查看器）、阶段 3（定时自动更新、设置页和任务页）、阶段 4（LLM 摘要）、阶段 5（Netscape 书签 HTML 导入导出、快照正文全文搜索）、阶段 6（容器镜像）阶段 7（浏览器插件：插件令牌、插件抓取上传，插件在 `extension/`）以及阶段 8（服务器抓取附带 Cookie、插件支持 Firefox）。"每个书签只保留最近 N 个版本"暂缓。各阶段说明见 `ARCHITECTURE.md` 第 13 节。
 
 技术栈：后端 Go，前端 React + Vite + Tailwind CSS，前端依赖和构建脚本由 pnpm 管理。
 
@@ -27,7 +27,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 运行二进制：`bin/bookmark [serve] [--listen ADDR] [--data-dir DIR] [--trust-proxy] [--cookie-secure auto|true|false]`，`bin/bookmark version` 输出版本。
 - 快照浏览器按需启动。使用 `--chrome-path PATH` 指定，或在 PATH 中安装独立 Headless Shell 或系统 Chromium。默认 2 个并发任务，可用 `--snapshot-concurrency N` 调整。仅抓取指定内网站点时可用 `--allowed-hosts HOST,CIDR`。
 - 出站代理在设置页配置。
-- 浏览器插件在 `extension/`，纯 JS 无构建步骤，在 Chromium 中“加载已解压的扩展程序”。令牌在设置页创建。
+- 浏览器插件在 `extension/`，纯 JS 无构建步骤，在 Chromium 中“加载已解压的扩展程序”，在 Firefox 的 `about:debugging` 中临时载入 `manifest.json`。令牌在设置页创建。
 - LLM 摘要在设置页配置。API key 也可以用环境变量 `BOOKMARK_LLM_API_KEY` 提供（没有命令行参数），设置后设置页只读。
 - 首次启动时服务在日志里打印一次性 setup token，用它在 `/setup` 页设置用户名和密码。
 - 重置密码：`bin/bookmark passwd --data-dir DIR`。终端里会无回显地读两次密码，管道输入则每行读一个值（库里还没有账号时，第一行是用户名）。重置后所有会话失效，插件令牌全部吊销。
@@ -49,7 +49,7 @@ Claude（Opus）负责规划和编排，Codex（`gpt-6.2-sol`，推理强度 hig
 
   ```sh
   codex exec -m gpt-6.2-sol -c model_reasoning_effort="high" \
-    --sandbox workspace-write -C . -o /tmp/codex-last.md - < /tmp/codex-task.md
+    --sandbox workspace-write -C . -o /tmp/bookmark-codex-last.md - < /tmp/bookmark-codex-task.md
   ```
 
   任务较长时用 Bash 的 `run_in_background` 运行，结束后读 `-o` 指定的文件拿到 Codex 的最终答复。需要接着上一轮继续时用 `codex exec resume --last`。

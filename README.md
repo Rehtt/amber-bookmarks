@@ -32,7 +32,20 @@ Amber 是一个自托管的书签管理与网页存档应用。收藏一个链�
 
 ## 快速开始
 
+### 下载预编译版本
+
+按系统和架构下载压缩包，解压后运行 `./amber`（Windows 上运行 `.\amber.exe`）。[GitHub Releases](https://github.com/Rehtt/amber-bookmarks/releases)
+
+抓取网页仍需要在本机安装系统 Chromium 或 Chromium Headless Shell。将其加入 PATH，或用 `--chrome-path` 指定可执行文件路径。
+
 ### 容器
+
+```sh
+docker run -d --name amber -p 8080:8080 -v amber-data:/data ghcr.io/rehtt/amber-bookmarks:latest
+docker logs amber
+```
+
+也可以从源码构建镜像。
 
 ```sh
 git clone https://github.com/Rehtt/amber-bookmarks.git

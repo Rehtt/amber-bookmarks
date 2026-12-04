@@ -32,6 +32,7 @@ Amber（自托管网络书签与网页存档，仓库 `github.com/Rehtt/amber-bo
 - 首次启动时服务在日志里打印一次性 setup token，用它在 `/setup` 页设置用户名和密码。
 - 重置密码：`bin/amber passwd --data-dir DIR`。终端里会无回显地读两次密码，管道输入则每行读一个值（库里还没有账号时，第一行是用户名）。重置后所有会话失效，插件令牌全部吊销。
 - 开发时在浏览器打开 `http://localhost:5173`，不要直接打开 8080，否则看到的是上次构建嵌入的前端。
+- 发版：推送 `v*` tag 触发 `.github/workflows/release.yml`（测试、5 平台二进制、插件 zip、GHCR 多架构镜像）。Release 正文由 `.github/scripts/release-notes.sh` 按约定式提交前缀生成，发版前可用 `bash .github/scripts/release-notes.sh vX.Y.Z` 预览，所以提交信息要保持 `feat(scope): ...`、`fix: ...` 格式。
 
 ## 注意事项
 

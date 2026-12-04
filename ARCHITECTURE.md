@@ -515,12 +515,22 @@ LIMIT 20
 
 `Dockerfile` 分三阶段：`node:24-trixie-slim` 用 corepack 启用 `packageManager` 声明的 pnpm 版本构建前端；`golang:1.27.1-trixie` 用与 `build` 目标相同的参数编译，版本号通过 `ARG VERSION` 传入（构建上下文不含 `.git`）；运行阶段基于 `debian:trixie-slim`。
 
+- 前端和 Go 构建阶段都使用 `BUILDPLATFORM`，Go 根据 `TARGETOS` 和 `TARGETARCH` 交叉编译。运行阶段按目标架构构建，跨架构时只有安装系统依赖和创建用户的 `RUN` 步骤通过 QEMU 执行。本地单架构构建使用同一个构建和目标平台。
 - 运行阶段安装 Debian 的 `chromium-headless-shell`（有安全更新，可执行文件在 PATH 中，`browserPath` 自动找到）、`ca-certificates` 和 `fonts-noto-cjk`。没有中文字体时截图里的中文显示为方块。
 - 以固定 UID/GID 10001 的非 root 用户和组 `amber` 运行，主目录为 `/home/amber`，入口为 `/usr/local/bin/amber`。保留 Chromium 沙箱，不加 `--no-sandbox`。
 - `AMBER_LISTEN=0.0.0.0:8080`、`AMBER_DATA_DIR=/data`，`/data` 声明为卷，属主 10001，权限 0700。挂载宿主目录时，目录属主要是 10001，或用 `--user` 指定与宿主目录属主一致的 UID。
 - 不设 HEALTHCHECK，镜像里没有 curl，也不为此增加子命令。
 - 镜像不自动更新 Chromium，需要定期重建拿到安全更新。
 - `.dockerignore` 排除 `.git`、`.claude`、`node_modules`、`dist`、`bin`、数据目录和文档。
+
+### GitHub 发版
+
+推送 `v*` 版本 tag 会触发 `.github/workflows/release.yml`，同一 tag 的运行由 concurrency 分组。流程包含三个 job。
+
+- `test` 安装前端依赖，运行 `make test` 和 `make lint`。两项都通过后，`release` 和 `image` 可以并行运行。
+- `release` 只构建一次前端，再用 tag 作为版本号交叉编译 Linux 和 macOS 的 amd64、arm64 版本，以及 Windows amd64 版本。发布包名为 `amber_<tag>_<os>_<arch>`，内含可执行文件、`LICENSE` 和 `README.md`。Windows 用 `.zip`，其余用 `.tar.gz`。浏览器插件打包为 `amber-extension_<tag>.zip`，所有压缩包的校验值写入 `SHA256SUMS`。
+- `release` 用 `.github/scripts/release-notes.sh` 根据版本间的提交生成 Release 正文。含 `-` 的 tag 标为预发布，正式版的更新说明以此前的正式版为起点。
+- `image` 向 `ghcr.io/rehtt/amber-bookmarks` 推送包含 `linux/amd64` 和 `linux/arm64` 的镜像。正式版发布完整版本、主次版本和 `latest` 标签，预发布镜像保留含预发布后缀的完整版本标签。
 
 ### 开发模式
 

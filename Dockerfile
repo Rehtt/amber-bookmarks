@@ -1,4 +1,4 @@
-FROM node:24-trixie-slim AS web
+FROM --platform=$BUILDPLATFORM node:24-trixie-slim AS web
 WORKDIR /src/web
 
 COPY web/package.json web/pnpm-lock.yaml ./
@@ -7,7 +7,7 @@ RUN corepack enable && pnpm install --frozen-lockfile
 COPY web/ ./
 RUN pnpm build
 
-FROM golang:1.27.1-trixie AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.1-trixie AS build
 WORKDIR /src
 
 ARG GOPROXY=https://proxy.golang.org,direct
@@ -20,7 +20,8 @@ COPY web/embed.go ./web/embed.go
 COPY --from=web /src/web/dist ./web/dist
 
 ARG VERSION=dev
-RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/amber ./cmd/amber
+ARG TARGETOS TARGETARCH
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/amber ./cmd/amber
 
 FROM debian:trixie-slim
 RUN apt-get update \

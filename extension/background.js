@@ -29,7 +29,7 @@ function reportProgress(message) {
   chrome.runtime.sendMessage({ type: "saveProgress", progress }).catch(() => {});
 }
 
-async function save({ tab, mode, withCookies, draft, bookmark }) {
+async function save({ tab, mode, withLoginState, scope, draft, bookmark }) {
   reportProgress(mode === "extension" ? "正在抓取当前页面…" : "正在保存…");
   // 上传等待响应时保持 worker 运行，弹窗关闭后也能记录结果。
   const keepAlive = setInterval(() => chrome.runtime.getPlatformInfo().catch(() => {}), 20_000);
@@ -41,16 +41,17 @@ async function save({ tab, mode, withCookies, draft, bookmark }) {
 
     // 优先抓取依赖当前标签页的内容，再发送创建书签或上传请求。
     const capture = mode === "extension" ? await capturePage(tab) : null;
-    const captureWithCookies = mode === "server" && withCookies;
-    const cookies = captureWithCookies ? await readCookies(tab) : [];
+    const captureWithLoginState = mode === "server" && withLoginState;
+    const cookies = captureWithLoginState ? await readCookies(tab, scope) : [];
+    const { storage, tooLarge } = captureWithLoginState ? await readStorage(tab) : {};
     const isNew = !bookmark;
     if (isNew) {
       reportProgress("正在保存书签…");
-      if (captureWithCookies) await checkTabUrl(tab);
+      if (captureWithLoginState) await checkTabUrl(tab);
       bookmark = await apiRequest(config, "/api/bookmarks", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...draft, url: tab.url, snapshot_now: mode === "server" && !captureWithCookies }),
+        body: JSON.stringify({ ...draft, url: tab.url, snapshot_now: mode === "server" && !captureWithLoginState }),
       });
     }
 
@@ -79,14 +80,14 @@ async function save({ tab, mode, withCookies, draft, bookmark }) {
         throw new Error("后端响应格式不正确");
       }
     } else if (mode === "server") {
-      if (!isNew || captureWithCookies) {
+      if (!isNew || captureWithLoginState) {
         reportProgress("正在提交服务器抓取…");
         const request = { method: "POST" };
-        if (cookies.length) {
+        if (captureWithLoginState) {
           request.headers = { "Content-Type": "application/json" };
-          request.body = JSON.stringify({ cookies });
+          request.body = JSON.stringify({ cookies, storage, user_agent: navigator.userAgent });
+          await checkTabUrl(tab);
         }
-        if (captureWithCookies) await checkTabUrl(tab);
         try {
           await apiRequest(config, `/api/bookmarks/${bookmark.id}/snapshots`, request);
         } catch (error) {
@@ -96,7 +97,7 @@ async function save({ tab, mode, withCookies, draft, bookmark }) {
           throw error;
         }
       }
-      message = "已提交服务器抓取";
+      message = tooLarge ? "已提交服务器抓取（页面存储过大，未附带）" : "已提交服务器抓取";
     }
     result = { ok: true, message, bookmark };
   } catch (error) {
@@ -128,7 +129,7 @@ async function checkTabUrl(tab) {
   if (current?.url !== tab.url) throw new Error("页面地址已变化，请重新打开弹窗");
 }
 
-async function readCookies(tab) {
+async function readCookies(tab, scope) {
   let cookies;
   try {
     let storeId = tab.cookieStoreId;
@@ -136,7 +137,7 @@ async function readCookies(tab) {
       const stores = await chrome.cookies.getAllCookieStores();
       storeId = stores.find((store) => store.tabIds.includes(tab.id))?.id;
     }
-    const filter = { url: tab.url };
+    const filter = scope ? { domain: scope } : { url: tab.url };
     if (storeId) filter.storeId = storeId;
 
     try {
@@ -168,6 +169,46 @@ async function readCookies(tab) {
       expires: cookie.session || cookie.expirationDate == null ? undefined : Math.trunc(cookie.expirationDate),
     };
   });
+}
+
+async function readStorage(tab) {
+  try {
+    const [injection] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: readPageStorage,
+    });
+    const result = injection?.result;
+    if (result?.origin === new URL(tab.url).origin) {
+      if (result.tooLarge) return { tooLarge: true };
+      return { storage: result };
+    }
+  } catch {
+    // 无法注入脚本或读取页面存储时，仍可附带其他登录状态。
+  }
+  return {};
+}
+
+// 此函数由 executeScript 注入主框架，所用的逻辑必须定义在函数内部。
+function readPageStorage() {
+  const origin = location.origin;
+  const local = Object.create(null);
+  const session = Object.create(null);
+  const encoder = new TextEncoder();
+  let entries = 0;
+  let bytes = 0;
+  for (const [source, target] of [[localStorage, local], [sessionStorage, session]]) {
+    for (let index = 0; index < source.length; index++) {
+      const key = source.key(index);
+      if (key === null) continue;
+      const value = source.getItem(key);
+      if (value === null) continue;
+      entries++;
+      bytes += encoder.encode(key).length + encoder.encode(value).length;
+      if (entries > 10_000 || bytes > 10 * 1024 * 1024) return { origin, tooLarge: true };
+      target[key] = value;
+    }
+  }
+  return { origin, local, session };
 }
 
 async function capturePage(tab) {

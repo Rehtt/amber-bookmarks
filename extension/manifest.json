@@ -1,10 +1,10 @@
 {
   "manifest_version": 3,
   "name": "书签",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "minimum_chrome_version": "121",
   "permissions": ["activeTab", "pageCapture", "scripting", "storage", "cookies"],
-  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "optional_host_permissions": ["*://*/*"],
   "background": {
     "service_worker": "background.js",
     "scripts": ["background.js"],

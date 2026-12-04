@@ -23,6 +23,7 @@ extensionCapture.disabled = !canCapturePage;
 let config;
 let tab;
 let bookmark;
+let cookieScope = "";
 let tagNames = [];
 let saving = false;
 
@@ -142,7 +143,7 @@ form.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (fields.disabled) return;
   const snapshotMode = mode.value;
-  const withCookies = snapshotMode === "server" && sendCookies.checked;
+  const withLoginState = snapshotMode === "server" && sendCookies.checked;
   const draft = bookmark ? null : {
     title: title.value,
     description: description.value,
@@ -153,16 +154,23 @@ form.addEventListener("submit", async (event) => {
   showStatus("");
   updateControls();
   try {
-    if (withCookies) {
+    let scope;
+    if (withLoginState) {
+      const host = cookieScope.replace(/\.$/, "");
+      if (host.includes(".") && !host.includes(":") && !/^\d+(?:\.\d+){3}$/.test(host)) {
+        scope = cookieScope;
+      }
+      const origin = scope ? `*://*.${scope}/*` : hostPermissionPattern(new URL(tab.url));
       // 在 submit 的用户手势内直接发起权限申请。
-      const request = chrome.permissions.request({ origins: [hostPermissionPattern(new URL(tab.url))] });
-      if (!(await request)) throw new Error("未授予访问该网站的权限，无法附带 Cookie");
+      const request = chrome.permissions.request({ origins: [origin] });
+      if (!(await request)) throw new Error("未授予访问该网站的权限，无法附带登录状态");
     }
     const result = await chrome.runtime.sendMessage({
       type: "saveBookmark",
       tab: { id: tab.id, windowId: tab.windowId, url: tab.url, cookieStoreId: tab.cookieStoreId },
       mode: snapshotMode,
-      withCookies,
+      withLoginState,
+      ...(scope ? { scope } : {}),
       draft,
       bookmark: bookmark ? { id: bookmark.id, url: bookmark.url, title: bookmark.title, tags: bookmark.tags } : null,
     });
@@ -209,6 +217,9 @@ async function init() {
   mode.value = ["server", "none"].includes(settings.snapshotMode) ? settings.snapshotMode : defaultMode;
   sendCookies.checked = settings.sendCookies ?? true;
   updateControls();
+  const scopeRequest = apiRequest(config, `/api/cookie-scope?${new URLSearchParams({ url: tab.url })}`)
+    .then(({ domain }) => typeof domain === "string" ? domain : "")
+    .catch(() => "");
   try {
     showExisting(await lookupBookmark(config, tab.url));
   } catch (error) {
@@ -217,6 +228,7 @@ async function init() {
     await fillDraft();
     void loadTags();
   }
+  cookieScope = await scopeRequest;
   showStatus("");
   form.hidden = false;
 }

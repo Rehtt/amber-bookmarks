@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"bookmark/internal/auth"
-	"bookmark/internal/store"
+	"github.com/Rehtt/Amber/internal/auth"
+	"github.com/Rehtt/Amber/internal/store"
 )
 
 func TestServeDataDirectoryLock(t *testing.T) {

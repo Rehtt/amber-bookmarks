@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"bookmark/internal/llm"
-	"bookmark/internal/snapshot"
-	"bookmark/internal/store"
+	"github.com/Rehtt/Amber/internal/llm"
+	"github.com/Rehtt/Amber/internal/snapshot"
+	"github.com/Rehtt/Amber/internal/store"
 )
 
 func issuePluginToken(t *testing.T, c *client) map[string]string {

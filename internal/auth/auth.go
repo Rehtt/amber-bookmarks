@@ -16,11 +16,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"bookmark/internal/store"
+	"github.com/Rehtt/Amber/internal/store"
 )
 
 const (
-	CookieName = "bookmark_session"
+	CookieName = "amber_session"
 
 	SessionTTL    = 30 * 24 * time.Hour
 	touchInterval = 24 * time.Hour // 超过一天才更新 last_seen_at 并续期

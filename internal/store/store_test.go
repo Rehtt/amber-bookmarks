@@ -64,7 +64,7 @@ func TestOpenPermissionsAndReopen(t *testing.T) {
 	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {
 		t.Errorf("数据目录权限 = %v, err = %v, want 0700", fi.Mode().Perm(), err)
 	}
-	if fi, err := os.Stat(filepath.Join(dir, "bookmark.db")); err != nil || fi.Mode().Perm() != 0o600 {
+	if fi, err := os.Stat(filepath.Join(dir, "amber.db")); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Errorf("数据库权限 = %v, err = %v, want 0600", fi.Mode().Perm(), err)
 	}
 
@@ -144,7 +144,7 @@ func TestMigrateFailureRollsBack(t *testing.T) {
 
 func TestMigrateSnapshotFTS(t *testing.T) {
 	dir := t.TempDir()
-	u := url.URL{Scheme: "file", Path: filepath.Join(dir, "bookmark.db"), RawQuery: dsnQuery}
+	u := url.URL{Scheme: "file", Path: filepath.Join(dir, "amber.db"), RawQuery: dsnQuery}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		t.Fatal(err)

@@ -129,7 +129,7 @@ func TestCleanupOrphans(t *testing.T) {
 	deletedBookmark := mk("5/whatever")
 	stray := filepath.Join(data, "snapshots", "stray.txt")
 	_ = os.WriteFile(stray, []byte("x"), 0o600)
-	outside := filepath.Join(data, "bookmark.db")
+	outside := filepath.Join(data, "amber.db")
 	_ = os.WriteFile(outside, []byte("db"), 0o600)
 
 	removed := f.CleanupOrphans([]string{"snapshots/1/keep"}, []int64{1})

@@ -29,7 +29,7 @@ type Store struct {
 	now func() time.Time
 }
 
-// Open 在 dataDir 下打开（必要时创建）bookmark.db 并执行迁移。
+// Open 在 dataDir 下打开（必要时创建）amber.db 并执行迁移。
 // 目录权限 0700，数据库文件 0600。-wal 和 -shm 文件沿用主库的权限。
 func Open(dataDir string) (*Store, error) {
 	dir, err := filepath.Abs(dataDir)
@@ -40,7 +40,7 @@ func Open(dataDir string) (*Store, error) {
 		return nil, fmt.Errorf("创建数据目录: %w", err)
 	}
 
-	dbPath := filepath.Join(dir, "bookmark.db")
+	dbPath := filepath.Join(dir, "amber.db")
 	// 先以 0600 创建空文件，否则 SQLite 会按 umask 创建成 0644。
 	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {

@@ -6,9 +6,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"bookmark/internal/jobs"
-	"bookmark/internal/llm"
-	"bookmark/internal/store"
+	"github.com/Rehtt/Amber/internal/jobs"
+	"github.com/Rehtt/Amber/internal/llm"
+	"github.com/Rehtt/Amber/internal/store"
 )
 
 type settingsJSON struct {

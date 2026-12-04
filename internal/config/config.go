@@ -27,7 +27,7 @@ type Config struct {
 	TrustProxy          bool   // 为真时认 X-Forwarded-Proto 来判断是否 HTTPS
 	CookieSecure        string // auto / true / false
 	Dev                 bool   // 开发模式：最小快照间隔放宽到 1 分钟，调度每 10 秒检查一次
-	// LLMAPIKey 来自环境变量 BOOKMARK_LLM_API_KEY，优先于设置页保存的 key。
+	// LLMAPIKey 来自环境变量 AMBER_LLM_API_KEY，优先于设置页保存的 key。
 	// 只提供环境变量，不提供命令行参数：命令行参数会出现在 ps 和 /proc/*/cmdline 里。
 	LLMAPIKey string
 }
@@ -55,7 +55,7 @@ func Parse(args []string, getenv func(string) string, output io.Writer) (Config,
 	fs := newFlagSet("serve", output)
 
 	var c Config
-	fs.StringVar(&c.Listen, "listen", envOr(getenv, "BOOKMARK_LISTEN", DefaultListen), "监听地址")
+	fs.StringVar(&c.Listen, "listen", envOr(getenv, "AMBER_LISTEN", DefaultListen), "监听地址")
 	dataDirFlag(fs, &c.DataDir, getenv)
 	fs.BoolVar(&c.TrustProxy, "trust-proxy", false, "信任反向代理的 X-Forwarded-Proto，用于判断 cookie 是否加 Secure")
 	fs.StringVar(&c.CookieSecure, "cookie-secure", "auto", "会话 cookie 是否加 Secure：auto、true 或 false")
@@ -63,26 +63,26 @@ func Parse(args []string, getenv func(string) string, output io.Writer) (Config,
 	fs.StringVar(&c.ChromePath, "chrome-path", "", "抓取浏览器的可执行文件路径")
 	fs.IntVar(&c.SnapshotConcurrency, "snapshot-concurrency", 2, "并发快照任务数")
 	fs.StringVar(&c.UserAgent, "user-agent", "", "抓取浏览器的 User-Agent")
-	fs.StringVar(&c.AllowedHosts, "allowed-hosts", getenv("BOOKMARK_ALLOWED_HOSTS"), "允许抓取的主机名或 CIDR，以逗号分隔")
+	fs.StringVar(&c.AllowedHosts, "allowed-hosts", getenv("AMBER_ALLOWED_HOSTS"), "允许抓取的主机名或 CIDR，以逗号分隔")
 	fs.BoolVar(&c.Dev, "dev", false, "开发模式：最小快照间隔放宽到 1 分钟，调度每 10 秒检查一次。不要在生产环境使用")
-	fs.BoolVar(&c.AllowPrivateNetwork, "allow-private-network", false, "允许抓取私有网络（环境变量 BOOKMARK_ALLOW_PRIVATE_NETWORK）")
+	fs.BoolVar(&c.AllowPrivateNetwork, "allow-private-network", false, "允许抓取私有网络（环境变量 AMBER_ALLOW_PRIVATE_NETWORK）")
 	if err := parse(fs, args, output); err != nil {
 		return Config{}, err
 	}
 	// 命令行优先：只有没传 flag 时才看环境变量，非法的环境变量因此不会挡住显式覆盖。
 	privateSet := false
 	fs.Visit(func(f *flag.Flag) { privateSet = privateSet || f.Name == "allow-private-network" })
-	c.LLMAPIKey = strings.TrimSpace(getenv("BOOKMARK_LLM_API_KEY"))
+	c.LLMAPIKey = strings.TrimSpace(getenv("AMBER_LLM_API_KEY"))
 	if strings.ContainsFunc(c.LLMAPIKey, unicode.IsControl) {
 		// 不在错误信息里带上 key 本身。
-		err := fmt.Errorf("BOOKMARK_LLM_API_KEY 不能包含控制字符（换行、制表符等）")
+		err := fmt.Errorf("AMBER_LLM_API_KEY 不能包含控制字符（换行、制表符等）")
 		reportError(fs, output, err)
 		return Config{}, err
 	}
-	if v := getenv("BOOKMARK_ALLOW_PRIVATE_NETWORK"); !privateSet && v != "" {
+	if v := getenv("AMBER_ALLOW_PRIVATE_NETWORK"); !privateSet && v != "" {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
-			err = fmt.Errorf("BOOKMARK_ALLOW_PRIVATE_NETWORK: %w", err)
+			err = fmt.Errorf("AMBER_ALLOW_PRIVATE_NETWORK: %w", err)
 			reportError(fs, output, err)
 			return Config{}, err
 		}
@@ -126,7 +126,7 @@ func newFlagSet(name string, output io.Writer) *flag.FlagSet {
 }
 
 func dataDirFlag(fs *flag.FlagSet, dst *string, getenv func(string) string) {
-	fs.StringVar(dst, "data-dir", envOr(getenv, "BOOKMARK_DATA_DIR", DefaultDataDir), "数据目录")
+	fs.StringVar(dst, "data-dir", envOr(getenv, "AMBER_DATA_DIR", DefaultDataDir), "数据目录")
 }
 
 // parse 解析并拒绝多余的位置参数。

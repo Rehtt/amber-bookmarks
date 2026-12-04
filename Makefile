@@ -1,6 +1,6 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 CONTAINER ?= docker
-IMAGE ?= bookmark
+IMAGE ?= amber
 GOPROXY ?= $(shell go env GOPROXY 2>/dev/null)
 
 .PHONY: web-install web-build build image ensure-dist test test-chrome lint dev-api dev-web
@@ -12,7 +12,7 @@ web-build:
 	cd web && pnpm build
 
 build: web-build
-	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/bookmark ./cmd/bookmark
+	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/amber ./cmd/amber
 
 image:
 	$(CONTAINER) build --build-arg VERSION=$(VERSION) $(if $(GOPROXY),--build-arg GOPROXY=$(GOPROXY)) -t $(IMAGE):$(VERSION) -t $(IMAGE):latest .
@@ -21,7 +21,7 @@ image:
 ensure-dist:
 	@if [ ! -f web/dist/index.html ]; then \
 		mkdir -p web/dist; \
-		echo '<!doctype html><title>bookmark</title><p>前端尚未构建，请运行 make web-build。</p>' > web/dist/index.html; \
+		echo '<!doctype html><title>Amber</title><p>前端尚未构建，请运行 make web-build。</p>' > web/dist/index.html; \
 	fi
 
 test: ensure-dist
@@ -29,7 +29,7 @@ test: ensure-dist
 	cd web && pnpm typecheck && pnpm test
 
 test-chrome: build
-	BOOKMARK_TEST_CHROME=1 go test -count=1 ./internal/snapshot/... ./cmd/bookmark
+	AMBER_TEST_CHROME=1 go test -count=1 ./internal/snapshot/... ./cmd/amber
 
 lint: ensure-dist
 	@out="$$(gofmt -l cmd internal web/embed.go)"; \
@@ -38,7 +38,7 @@ lint: ensure-dist
 	cd web && pnpm lint
 
 dev-api: ensure-dist
-	go run ./cmd/bookmark --data-dir ./data-dev --dev
+	go run ./cmd/amber --data-dir ./data-dev --dev
 
 dev-web:
 	cd web && pnpm dev

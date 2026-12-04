@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"bookmark/internal/netguard"
+	"github.com/Rehtt/Amber/internal/netguard"
 )
 
 func TestBrowserSelection(t *testing.T) {
@@ -38,11 +38,11 @@ func TestBrowserSelection(t *testing.T) {
 }
 
 func TestChromeCapture(t *testing.T) {
-	if os.Getenv("BOOKMARK_TEST_CHROME") != "1" {
+	if os.Getenv("AMBER_TEST_CHROME") != "1" {
 		t.Skip("make test-chrome enables real browsers")
 	}
 	var paths []string
-	if explicit := os.Getenv("BOOKMARK_TEST_CHROME_PATH"); explicit != "" {
+	if explicit := os.Getenv("AMBER_TEST_CHROME_PATH"); explicit != "" {
 		path, err := exec.LookPath(explicit)
 		if err != nil {
 			t.Fatal(err)
@@ -67,7 +67,7 @@ func TestChromeCapture(t *testing.T) {
 }
 
 func exerciseBrowser(t *testing.T, path string) {
-	const loginUA = "Bookmark-Chrome-Test/1.0"
+	const loginUA = "Amber-Chrome-Test/1.0"
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		switch r.URL.Path {

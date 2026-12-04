@@ -9,7 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"bookmark/internal/store"
+	"github.com/Rehtt/Amber/internal/store"
 )
 
 const (

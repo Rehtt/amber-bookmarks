@@ -7,8 +7,8 @@ import (
 	"log/slog"
 	"time"
 
-	"bookmark/internal/snapshot"
-	"bookmark/internal/store"
+	"github.com/Rehtt/Amber/internal/snapshot"
+	"github.com/Rehtt/Amber/internal/store"
 )
 
 // runSnapshot stages the capture, then commits the bookmark, version and job together.

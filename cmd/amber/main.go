@@ -1,4 +1,4 @@
-// 命令 bookmark 是网络书签服务的入口。
+// 命令 amber 是 Amber 服务的入口。
 package main
 
 import (
@@ -21,15 +21,15 @@ import (
 
 	"golang.org/x/term"
 
-	"bookmark/internal/auth"
-	"bookmark/internal/config"
-	"bookmark/internal/httpapi"
-	"bookmark/internal/jobs"
-	"bookmark/internal/llm"
-	"bookmark/internal/netguard"
-	"bookmark/internal/snapshot"
-	"bookmark/internal/store"
-	"bookmark/web"
+	"github.com/Rehtt/Amber/internal/auth"
+	"github.com/Rehtt/Amber/internal/config"
+	"github.com/Rehtt/Amber/internal/httpapi"
+	"github.com/Rehtt/Amber/internal/jobs"
+	"github.com/Rehtt/Amber/internal/llm"
+	"github.com/Rehtt/Amber/internal/netguard"
+	"github.com/Rehtt/Amber/internal/snapshot"
+	"github.com/Rehtt/Amber/internal/store"
+	"github.com/Rehtt/Amber/web"
 )
 
 // version 由构建时的 -ldflags "-X main.version=..." 注入。

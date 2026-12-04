@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"strings"
 
-	"bookmark/internal/store"
+	"github.com/Rehtt/Amber/internal/store"
 )
 
 const apiTokenPrefix = "bmk_"

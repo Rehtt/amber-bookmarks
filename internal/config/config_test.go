@@ -25,13 +25,13 @@ func TestParse(t *testing.T) {
 		{"默认值", nil, nil, Config{Listen: DefaultListen, DataDir: DefaultDataDir, TrustProxy: false, CookieSecure: "auto", SnapshotConcurrency: 2}, false},
 		{
 			"环境变量覆盖默认值", nil,
-			map[string]string{"BOOKMARK_LISTEN": "0.0.0.0:9000", "BOOKMARK_DATA_DIR": "/var/lib/bm"},
-			Config{Listen: "0.0.0.0:9000", DataDir: "/var/lib/bm", TrustProxy: false, CookieSecure: "auto", SnapshotConcurrency: 2}, false,
+			map[string]string{"AMBER_LISTEN": "0.0.0.0:9000", "AMBER_DATA_DIR": "/var/lib/amber"},
+			Config{Listen: "0.0.0.0:9000", DataDir: "/var/lib/amber", TrustProxy: false, CookieSecure: "auto", SnapshotConcurrency: 2}, false,
 		},
 		{
 			"flag 覆盖环境变量",
 			[]string{"--listen", "127.0.0.1:1234", "--data-dir=/tmp/x"},
-			map[string]string{"BOOKMARK_LISTEN": "0.0.0.0:9000", "BOOKMARK_DATA_DIR": "/var/lib/bm"},
+			map[string]string{"AMBER_LISTEN": "0.0.0.0:9000", "AMBER_DATA_DIR": "/var/lib/amber"},
 			Config{Listen: "127.0.0.1:1234", DataDir: "/tmp/x", TrustProxy: false, CookieSecure: "auto", SnapshotConcurrency: 2}, false,
 		},
 		{
@@ -39,14 +39,14 @@ func TestParse(t *testing.T) {
 			Config{Listen: DefaultListen, DataDir: DefaultDataDir, TrustProxy: true, CookieSecure: "true", SnapshotConcurrency: 2}, false,
 		},
 		{
-			"环境变量允许私有网络", nil, map[string]string{"BOOKMARK_ALLOW_PRIVATE_NETWORK": "true"},
+			"环境变量允许私有网络", nil, map[string]string{"AMBER_ALLOW_PRIVATE_NETWORK": "true"},
 			Config{Listen: DefaultListen, DataDir: DefaultDataDir, CookieSecure: "auto", SnapshotConcurrency: 2, AllowPrivateNetwork: true}, false,
 		},
 		{
-			"flag 覆盖环境变量，即使环境变量不合法", []string{"--allow-private-network=false"}, map[string]string{"BOOKMARK_ALLOW_PRIVATE_NETWORK": "yes"},
+			"flag 覆盖环境变量，即使环境变量不合法", []string{"--allow-private-network=false"}, map[string]string{"AMBER_ALLOW_PRIVATE_NETWORK": "yes"},
 			Config{Listen: DefaultListen, DataDir: DefaultDataDir, CookieSecure: "auto", SnapshotConcurrency: 2}, false,
 		},
-		{"环境变量不合法", nil, map[string]string{"BOOKMARK_ALLOW_PRIVATE_NETWORK": "yes"}, Config{}, true},
+		{"环境变量不合法", nil, map[string]string{"AMBER_ALLOW_PRIVATE_NETWORK": "yes"}, Config{}, true},
 		{
 			"开发模式", []string{"--dev"}, nil,
 			Config{Listen: DefaultListen, DataDir: DefaultDataDir, CookieSecure: "auto", SnapshotConcurrency: 2, Dev: true}, false,
@@ -111,11 +111,11 @@ func TestParsePasswd(t *testing.T) {
 	if err != nil || got.DataDir != DefaultDataDir {
 		t.Errorf("默认值 = %+v, %v", got, err)
 	}
-	got, err = ParsePasswd(nil, env(map[string]string{"BOOKMARK_DATA_DIR": "/env"}), io.Discard)
+	got, err = ParsePasswd(nil, env(map[string]string{"AMBER_DATA_DIR": "/env"}), io.Discard)
 	if err != nil || got.DataDir != "/env" {
 		t.Errorf("环境变量 = %+v, %v", got, err)
 	}
-	got, err = ParsePasswd([]string{"--data-dir", "/flag"}, env(map[string]string{"BOOKMARK_DATA_DIR": "/env"}), io.Discard)
+	got, err = ParsePasswd([]string{"--data-dir", "/flag"}, env(map[string]string{"AMBER_DATA_DIR": "/env"}), io.Discard)
 	if err != nil || got.DataDir != "/flag" {
 		t.Errorf("flag 优先 = %+v, %v", got, err)
 	}
@@ -130,8 +130,8 @@ func TestParsePasswd(t *testing.T) {
 }
 
 func TestParseInvalidPrivateNetworkEnvNamesVariable(t *testing.T) {
-	_, err := Parse(nil, env(map[string]string{"BOOKMARK_ALLOW_PRIVATE_NETWORK": "yes"}), io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "BOOKMARK_ALLOW_PRIVATE_NETWORK") {
+	_, err := Parse(nil, env(map[string]string{"AMBER_ALLOW_PRIVATE_NETWORK": "yes"}), io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "AMBER_ALLOW_PRIVATE_NETWORK") {
 		t.Fatalf("错误应包含变量名: %v", err)
 	}
 }
@@ -139,7 +139,7 @@ func TestParseInvalidPrivateNetworkEnvNamesVariable(t *testing.T) {
 const testLLMKey = "sk-super-secret-1234567890"
 
 func TestLLMAPIKeyFromEnvOnly(t *testing.T) {
-	got, err := Parse(nil, env(map[string]string{"BOOKMARK_LLM_API_KEY": "  " + testLLMKey + " \n"}), io.Discard)
+	got, err := Parse(nil, env(map[string]string{"AMBER_LLM_API_KEY": "  " + testLLMKey + " \n"}), io.Discard)
 	if err != nil || got.LLMAPIKey != testLLMKey {
 		t.Fatalf("环境变量应被读取并去掉首尾空白: %q, %v", got.LLMAPIKey, err)
 	}
@@ -152,7 +152,7 @@ func TestLLMAPIKeyFromEnvOnly(t *testing.T) {
 func TestLLMAPIKeyRejectsControlCharacters(t *testing.T) {
 	for _, key := range []string{"sk-a\tb", "sk-a\x00b", "sk-a\nb"} {
 		var out strings.Builder
-		_, err := Parse(nil, env(map[string]string{"BOOKMARK_LLM_API_KEY": key}), &out)
+		_, err := Parse(nil, env(map[string]string{"AMBER_LLM_API_KEY": key}), &out)
 		if err == nil {
 			t.Errorf("%q 应被拒绝", key)
 			continue
@@ -208,7 +208,7 @@ func TestConfigFormattingRedactsLLMKey(t *testing.T) {
 // 错误输出里也不能有 key（比如参数错误时把环境一并打印）。
 func TestParseErrorOutputDoesNotContainLLMKey(t *testing.T) {
 	var out strings.Builder
-	_, err := Parse([]string{"--cookie-secure=maybe"}, env(map[string]string{"BOOKMARK_LLM_API_KEY": testLLMKey}), &out)
+	_, err := Parse([]string{"--cookie-secure=maybe"}, env(map[string]string{"AMBER_LLM_API_KEY": testLLMKey}), &out)
 	if err == nil {
 		t.Fatal("应该报错")
 	}

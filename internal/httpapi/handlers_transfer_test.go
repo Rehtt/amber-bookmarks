@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"bookmark/internal/store"
+	"github.com/Rehtt/Amber/internal/store"
 )
 
 func bookmarkUpload(t *testing.T, file io.Reader, snapshotNow string) (string, map[string]string) {

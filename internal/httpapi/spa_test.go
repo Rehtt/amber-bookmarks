@@ -10,7 +10,7 @@ import (
 	"testing/fstest"
 )
 
-const indexHTML = "<!doctype html><title>bookmark</title>"
+const indexHTML = "<!doctype html><title>Amber</title>"
 
 func testUI() fstest.MapFS {
 	return fstest.MapFS{
@@ -78,7 +78,7 @@ func TestSPA(t *testing.T) {
 					t.Fatalf("Cache-Control = %q, want %q", got, tt.cache)
 				}
 			}
-			if tt.status == 404 && strings.Contains(string(body), "<title>bookmark</title>") {
+			if tt.status == 404 && strings.Contains(string(body), "<title>Amber</title>") {
 				t.Fatalf("404 响应不应回退到 index.html")
 			}
 			if tt.json404 {

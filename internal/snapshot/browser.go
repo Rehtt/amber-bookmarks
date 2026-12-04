@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"bookmark/internal/netguard"
+	"github.com/Rehtt/Amber/internal/netguard"
 
 	"github.com/chromedp/cdproto"
 	"github.com/chromedp/cdproto/browser"

@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strconv"
 
-	"bookmark/internal/auth"
+	"github.com/Rehtt/Amber/internal/auth"
 )
 
 type statusResp struct {

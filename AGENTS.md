@@ -1,4 +1,4 @@
-# 网络书签项目
+# Amber
 
 后端使用 Go，前端使用 React、Vite 和 Tailwind CSS，前端依赖和构建脚本由 pnpm 管理。
 

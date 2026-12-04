@@ -11,9 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"bookmark/internal/llm"
-	"bookmark/internal/snapshot"
-	"bookmark/internal/store"
+	"github.com/Rehtt/Amber/internal/llm"
+	"github.com/Rehtt/Amber/internal/snapshot"
+	"github.com/Rehtt/Amber/internal/store"
 )
 
 const (
@@ -59,7 +59,7 @@ type Options struct {
 	MinIntervalMinutes int64
 	// Summarizer 生成摘要。为 nil 时不启动摘要 worker，摘要任务留在队列里。
 	Summarizer Summarizer
-	// LLMAPIKey 是环境变量 BOOKMARK_LLM_API_KEY 提供的 key，优先于库里保存的。
+	// LLMAPIKey 是环境变量 AMBER_LLM_API_KEY 提供的 key，优先于库里保存的。
 	LLMAPIKey string
 }
 

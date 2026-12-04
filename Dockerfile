@@ -20,7 +20,7 @@ COPY web/embed.go ./web/embed.go
 COPY --from=web /src/web/dist ./web/dist
 
 ARG VERSION=dev
-RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/bookmark ./cmd/bookmark
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/amber ./cmd/amber
 
 FROM debian:trixie-slim
 RUN apt-get update \
@@ -29,17 +29,17 @@ RUN apt-get update \
         ca-certificates \
         fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 10001 bookmark \
-    && useradd --uid 10001 --gid 10001 --create-home bookmark \
-    && install -d -o bookmark -g bookmark -m 0700 /data
+    && groupadd --gid 10001 amber \
+    && useradd --uid 10001 --gid 10001 --create-home amber \
+    && install -d -o amber -g amber -m 0700 /data
 
-COPY --from=build /out/bookmark /usr/local/bin/bookmark
+COPY --from=build /out/amber /usr/local/bin/amber
 
-ENV HOME=/home/bookmark \
-    BOOKMARK_LISTEN=0.0.0.0:8080 \
-    BOOKMARK_DATA_DIR=/data
+ENV HOME=/home/amber \
+    AMBER_LISTEN=0.0.0.0:8080 \
+    AMBER_DATA_DIR=/data
 VOLUME /data
 EXPOSE 8080
-USER bookmark
-ENTRYPOINT ["/usr/local/bin/bookmark"]
+USER amber
+ENTRYPOINT ["/usr/local/bin/amber"]
 CMD ["serve"]

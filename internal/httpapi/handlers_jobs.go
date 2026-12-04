@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"strconv"
 
-	"bookmark/internal/store"
+	"github.com/Rehtt/Amber/internal/store"
 )
 
 const (

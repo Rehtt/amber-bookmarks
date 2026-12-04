@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"bookmark/internal/store"
+	"github.com/Rehtt/Amber/internal/store"
 )
 
 func TestAPITokenAuthentication(t *testing.T) {

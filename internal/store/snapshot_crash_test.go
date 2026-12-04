@@ -11,15 +11,15 @@ import (
 	"testing"
 	"time"
 
-	"bookmark/internal/snapshot"
+	"github.com/Rehtt/Amber/internal/snapshot"
 	"modernc.org/sqlite"
 )
 
 // Stop the child in the last write of the real transaction, or immediately
 // after Commit returns. A TEMP trigger stays local to the child connection.
 func TestSnapshotCommitCrash(t *testing.T) {
-	if dir := os.Getenv("BOOKMARK_TEST_CRASH_DIR"); dir != "" {
-		before := os.Getenv("BOOKMARK_TEST_CRASH_POINT") == "before"
+	if dir := os.Getenv("AMBER_TEST_CRASH_DIR"); dir != "" {
+		before := os.Getenv("AMBER_TEST_CRASH_POINT") == "before"
 		pause := func() { fmt.Println("at boundary"); time.Sleep(time.Minute) }
 		if before {
 			sqlite.MustRegisterScalarFunction("pause_snapshot", 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
@@ -70,7 +70,7 @@ func TestSnapshotCommitCrash(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSnapshotCommitCrash$")
-			cmd.Env = append(os.Environ(), "BOOKMARK_TEST_CRASH_DIR="+dir, "BOOKMARK_TEST_CRASH_POINT="+point)
+			cmd.Env = append(os.Environ(), "AMBER_TEST_CRASH_DIR="+dir, "AMBER_TEST_CRASH_POINT="+point)
 			out, err := cmd.StdoutPipe()
 			if err != nil {
 				t.Fatal(err)

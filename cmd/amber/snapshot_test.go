@@ -23,10 +23,10 @@ import (
 
 // Exercise the embedded UI, the production queue and the archive response headers together.
 func TestSnapshotWorkflow(t *testing.T) {
-	if os.Getenv("BOOKMARK_TEST_CHROME") != "1" {
+	if os.Getenv("AMBER_TEST_CHROME") != "1" {
 		t.Skip("run make test-chrome")
 	}
-	path := os.Getenv("BOOKMARK_TEST_CHROME_PATH")
+	path := os.Getenv("AMBER_TEST_CHROME_PATH")
 	if path == "" {
 		for _, name := range []string{"chromium", "google-chrome", "chrome-headless-shell", "chromium-headless-shell", "headless_shell", "chromium-browser", "google-chrome-stable"} {
 			if found, err := exec.LookPath(name); err == nil {
@@ -41,7 +41,7 @@ func TestSnapshotWorkflow(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	dir := t.TempDir()
-	bin := filepath.Join("..", "..", "bin", "bookmark")
+	bin := filepath.Join("..", "..", "bin", "amber")
 	passwd := exec.CommandContext(ctx, bin, "passwd", "--data-dir", dir)
 	passwd.Stdin = strings.NewReader("reader\nsnapshot-test-password\n")
 	if out, err := passwd.CombinedOutput(); err != nil {

@@ -11,11 +11,11 @@ import (
 	"strings"
 	"sync"
 
-	"bookmark/internal/auth"
-	"bookmark/internal/jobs"
-	"bookmark/internal/llm"
-	"bookmark/internal/snapshot"
-	"bookmark/internal/store"
+	"github.com/Rehtt/Amber/internal/auth"
+	"github.com/Rehtt/Amber/internal/jobs"
+	"github.com/Rehtt/Amber/internal/llm"
+	"github.com/Rehtt/Amber/internal/snapshot"
+	"github.com/Rehtt/Amber/internal/store"
 )
 
 // Deps 是 handler 依赖的组件。

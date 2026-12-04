@@ -1,6 +1,6 @@
 # 页面快照选型实测：Chromium Headless Shell 与 go-webengine
 
-2026-12-03 · 网络书签项目 · Linux amd64
+2026-12-03 · Amber 项目 · Linux amd64
 
 **建议用 Chromium Headless Shell 实现本项目的 `Capturer`。** 在同一组本地样页上，Shell 保存了中文静态文章、由 JavaScript 请求生成的正文，以及滚动后才出现的图片。三份原始 MHTML 均能由工作区现有代码转换成单文件 HTML。go-webengine v0.49.5 的热态静态截图只用 53 ms，也能提取动态正文，但其公开接口缺少原始 MHTML 导出，截图还漏掉了长页底图。它适合需要纯 Go 分发的正文或预览工具，直接替换当前抓取器会影响原件下载和离线查看。[项目功能要求](./PROJECT.md#快照) · [架构中的快照流水线](./ARCHITECTURE.md#3-快照流水线) · [go-webengine 固定版本源码](https://github.com/go-webengine/engine/tree/v0.49.5)
 
@@ -60,18 +60,18 @@
 
 **go-webengine 需要承担存档器的工作。** 它可返回实时 DOM 和位图，`Document.HTML` 则是获取时的源码。要接现有流水线，需要关联同次渲染使用的资源响应和最终 URL，处理 CSS、图片、框架等引用，再生成可解析、可下载的 MHTML。简单拼装 MIME 也不能据此声称保留了页面的全部状态。抓取层还要捕获主文档状态和类型、为各任务配置独立会话，并统一所有网络出口。普通路径上的 Transport 测试仅说明本样例经过了它；源码中的其他网络客户端也需要纳入出站策略。引擎嵌进服务后，网页渲染与 API 共用进程和内存，要求故障隔离时可以复用同一可执行文件启动受限子进程。[引擎 API](https://github.com/go-webengine/engine/blob/v0.49.5/engine.go) · [交互与 DOM](https://github.com/go-webengine/engine/blob/v0.49.5/interactive.go) · [网络实现](https://github.com/go-webengine/engine/blob/v0.49.5/net_http.go)
 
-**分发和升级。** 独立 Shell 以 Chromium 的 content 模块为基础；系统 Chromium 的 `--headless` 使用完整浏览器，本次仅用它生成参照图。Go 服务可通过可执行路径启动独立 Shell。此次 Linux 包下载约 126 MiB，解压约 282 MiB，另依赖系统动态库和字体。应用自身仍可按现有 Makefile 构建为一个嵌入前端的 Go 可执行文件，主机要另外提供浏览器。go-webengine 的 BSD-3-Clause 引擎可用 `CGO_ENABLED=0` 编入程序，本次含渲染、JS 和测量逻辑的裁剪版驱动约 36 MiB；这是驱动总大小，不能直接当作 bookmark 的增量。v0.49.5 的最低 Go 版本为 1.27.4，高于当前项目声明的 1.27.1。上游 CI 覆盖六种 64 位 Linux 架构的交叉构建。随应用链接意味着浏览器库更新须重新构建并发布应用。[Shell 的实现与分发](https://developer.chrome.com/docs/automation-and-testing/headless-chrome-shell) · [项目构建](./Makefile) · [Go 引擎依赖](https://github.com/go-webengine/engine/blob/v0.49.5/go.mod) · [构建矩阵](https://github.com/go-webengine/engine/blob/v0.49.5/.github/workflows/ci.yml) · [引擎许可](https://github.com/go-webengine/engine/blob/v0.49.5/LICENSE)
+**分发和升级。** 独立 Shell 以 Chromium 的 content 模块为基础；系统 Chromium 的 `--headless` 使用完整浏览器，本次仅用它生成参照图。Go 服务可通过可执行路径启动独立 Shell。此次 Linux 包下载约 126 MiB，解压约 282 MiB，另依赖系统动态库和字体。应用自身仍可按现有 Makefile 构建为一个嵌入前端的 Go 可执行文件，主机要另外提供浏览器。go-webengine 的 BSD-3-Clause 引擎可用 `CGO_ENABLED=0` 编入程序，本次含渲染、JS 和测量逻辑的裁剪版驱动约 36 MiB；这是驱动总大小，不能直接当作 Amber 的增量。v0.49.5 的最低 Go 版本为 1.27.4，高于当前项目声明的 1.27.1。上游 CI 覆盖六种 64 位 Linux 架构的交叉构建。随应用链接意味着浏览器库更新须重新构建并发布应用。[Shell 的实现与分发](https://developer.chrome.com/docs/automation-and-testing/headless-chrome-shell) · [项目构建](./Makefile) · [Go 引擎依赖](https://github.com/go-webengine/engine/blob/v0.49.5/go.mod) · [构建矩阵](https://github.com/go-webengine/engine/blob/v0.49.5/.github/workflows/ci.yml) · [引擎许可](https://github.com/go-webengine/engine/blob/v0.49.5/LICENSE)
 
 ## 复现
 
 宿主为 Arch Linux x86_64（Linux 7.3.4，Xeon Gold 6130H，16 个逻辑 CPU，约 32 GiB 内存）。Shell 使用 chromedp v0.24.2、Go 1.27.1；go-webengine 使用 Go 1.27.4。分别独立运行样页，端口固定为本机 18763。浏览器以普通用户启动并保留沙箱。测试使用工作区当时的快照转换、正文提取和代理代码；这些文件当时尚未提交到基线 `a7adcb7`。报告不涉及服务 HTTP API 或数据库迁移。
 
-下列命令在仓库根目录的 Bash 中执行。需要 Python 3、Go、Node.js、`/usr/bin/chromium` 和独立 Shell。设置 `BOOKMARK_BENCH_SHELL` 为已解压的 **chrome-headless-shell** 可执行文件。参照构建与 Shell 均为 158.0.8127.36；本次 Shell linux64 压缩包的 SHA-256 为 `2d3a23017323c54fd457a678e4351f895c4076d8050e39d5aa6247f93448b73a`。[官方版本与下载索引](https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json)
+下列命令在仓库根目录的 Bash 中执行。需要 Python 3、Go、Node.js、`/usr/bin/chromium` 和独立 Shell。设置 `AMBER_BENCH_SHELL` 为已解压的 **chrome-headless-shell** 可执行文件。参照构建与 Shell 均为 158.0.8127.36；本次 Shell linux64 压缩包的 SHA-256 为 `2d3a23017323c54fd457a678e4351f895c4076d8050e39d5aa6247f93448b73a`。[官方版本与下载索引](https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json)
 
 ```bash
 set -eu
-: "${BOOKMARK_BENCH_SHELL:?请先设置为独立 Shell 的绝对路径}"
-export BOOKMARK_BENCH_SHELL
+: "${AMBER_BENCH_SHELL:?请先设置为独立 Shell 的绝对路径}"
+export AMBER_BENCH_SHELL
 repo=$PWD
 bench_dir=$(mktemp -d)
 export bench_dir
@@ -172,7 +172,7 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-const profile=await mkdtemp(join(tmpdir(),'bookmark-replay-'));
+const profile=await mkdtemp(join(tmpdir(),'amber-replay-'));
 const child=spawn('/usr/bin/chromium',['--headless','--disable-background-networking','--no-first-run','--remote-debugging-pipe','--user-data-dir='+profile,'about:blank'],{stdio:['ignore','ignore','ignore','pipe','pipe']});
 const timer=setTimeout(()=>{child.kill();process.exit(2)},45000);
 let n=0, buf=Buffer.alloc(0), pending=new Map(), requests=[];
@@ -396,7 +396,7 @@ func capture(root context.Context, base, path, out string) (r Result) {
 	return
 }
 func main() {
-	exe := flag.String("exe", os.Getenv("BOOKMARK_BENCH_SHELL"), "")
+	exe := flag.String("exe", os.Getenv("AMBER_BENCH_SHELL"), "")
 	base := flag.String("base", "http://127.0.0.1:18763", "")
 	path := flag.String("path", "/static", "")
 	out := flag.String("out", "", "")
@@ -538,7 +538,7 @@ func main() {
 	var events []any
 	record := func(v any) { mu.Lock(); defer mu.Unlock(); events = append(events, v) }
 	opts := append([]chromedp.ExecAllocatorOption{}, chromedp.DefaultExecAllocatorOptions[:]...)
-	opts = append(opts, chromedp.ExecPath(os.Getenv("BOOKMARK_BENCH_SHELL")))
+	opts = append(opts, chromedp.ExecPath(os.Getenv("AMBER_BENCH_SHELL")))
 	a, ac := chromedp.NewExecAllocator(context.Background(), opts...)
 	defer ac()
 	b, bc := chromedp.NewContext(a)
@@ -578,7 +578,7 @@ func main() {
 
 <!-- bench-file webengine/go.mod -->
 ```text
-module bookmark-webengine-bench
+module amber-webengine-bench
 
 go 1.27.4
 
@@ -655,7 +655,7 @@ import (
 	"sync"
 	"time"
 
-	snapextract "bookmark-webengine-bench/extractsnapshot"
+	snapextract "amber-webengine-bench/extractsnapshot"
 	"github.com/go-opentype/opentype"
 	"github.com/go-webengine/engine"
 	"github.com/go-webengine/engine/dom"

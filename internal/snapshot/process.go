@@ -22,7 +22,7 @@ type pipeAllocator struct {
 func (a *pipeAllocator) Attaches() bool { return true }
 func (a *pipeAllocator) Wait()          { a.wg.Wait() }
 func (a *pipeAllocator) Allocate(ctx context.Context, opts ...chromedp.BrowserOption) (*chromedp.Browser, error) {
-	profile, err := os.MkdirTemp("", "bookmark-chromium-")
+	profile, err := os.MkdirTemp("", "amber-chromium-")
 	if err != nil {
 		return nil, err
 	}

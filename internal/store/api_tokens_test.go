@@ -13,7 +13,7 @@ import (
 
 func TestMigrateAPITokensFromV3(t *testing.T) {
 	dir := t.TempDir()
-	u := url.URL{Scheme: "file", Path: filepath.Join(dir, "bookmark.db"), RawQuery: dsnQuery}
+	u := url.URL{Scheme: "file", Path: filepath.Join(dir, "amber.db"), RawQuery: dsnQuery}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		t.Fatal(err)

@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"bookmark/internal/llm"
-	"bookmark/internal/store"
+	"github.com/Rehtt/Amber/internal/llm"
+	"github.com/Rehtt/Amber/internal/store"
 )
 
 const secretKey = "sk-test-SECRET-abcd1234"

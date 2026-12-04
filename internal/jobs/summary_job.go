@@ -8,8 +8,8 @@ import (
 	"runtime/debug"
 	"strings"
 
-	"bookmark/internal/llm"
-	"bookmark/internal/store"
+	"github.com/Rehtt/Amber/internal/llm"
+	"github.com/Rehtt/Amber/internal/store"
 )
 
 // LLMConfig 读取库里的摘要设置，并用环境变量的 key 覆盖库里保存的 key（环境变量优先）。

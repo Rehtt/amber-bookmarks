@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"bookmark/internal/store"
+	"github.com/Rehtt/Amber/internal/store"
 )
 
 var ctx = context.Background()

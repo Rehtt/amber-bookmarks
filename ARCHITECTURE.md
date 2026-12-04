@@ -8,16 +8,16 @@
 - 单用户自托管。
 - LLM 使用 OpenAI 兼容接口。
 - 存储为 SQLite（纯 Go 驱动，无 CGO）加本地文件。
-- Go module 路径为 `bookmark`，默认监听 `127.0.0.1:8080`。
+- Go module 路径为 `github.com/Rehtt/Amber`，默认监听 `127.0.0.1:8080`。
 
 ## 1. 目录结构
 
 ```
-bookmark/
+Amber/
 ├── go.mod                 # 单一模块，位于仓库根目录
 ├── Makefile
 ├── Dockerfile  .dockerignore   # 容器镜像（第 12 节）
-├── cmd/bookmark/main.go   # 子命令 serve（默认）/ passwd / version，组装依赖
+├── cmd/amber/main.go      # 子命令 serve（默认）/ passwd / version，组装依赖
 ├── internal/
 │   ├── config/            # flag + 环境变量解析
 │   ├── store/             # SQLite 打开、迁移、全部查询（手写 database/sql）
@@ -52,13 +52,13 @@ embed 的约定：
   func FS() fs.FS { sub, _ := fs.Sub(dist, "dist"); return sub }
   ```
 - 模式必须带 `all:` 前缀。Rollup 可能生成以 `_` 开头的 chunk 文件名，不带 `all:` 时这些文件会被静默排除。
-- `httpapi.New(deps, ui fs.FS)` 通过参数接收前端文件系统，只有 `cmd/bookmark` 导入 `web` 包。这样 `go test ./internal/...` 不依赖 dist，测试里用 `fstest.MapFS`。
+- `httpapi.New(deps, ui fs.FS)` 通过参数接收前端文件系统，只有 `cmd/amber` 导入 `web` 包。这样 `go test ./internal/...` 不依赖 dist，测试里用 `fstest.MapFS`。
 - `dist` 缺失时 `go build ./...` 会报 `no matching files found`。Makefile 的 `ensure-dist` 目标在缺少 `index.html` 时写一个占位页。发布构建总是先跑 `pnpm build`。
 - `go.mod` 中加 `ignore ./web/node_modules`（Go 1.25 起支持），避免 `./...` 扫进 node_modules。
 
 ## 2. 数据模型与迁移
 
-SQLite 使用 `modernc.org/sqlite`。DSN 里每个 pragma 单独写成一个 `_pragma=` 参数：`file:{data-dir}/bookmark.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_txlock=immediate`。`serve` 创建数据目录后以非阻塞方式独占 `serve.lock`，随后才打开数据库、清理孤儿目录和恢复任务。锁文件保留在原位置，操作系统在进程退出时释放锁，同目录的第二个服务立即报告路径。`passwd` 可在服务运行期间打开数据库。全程使用一个 `*sql.DB`。时间一律存 INTEGER（Unix 秒，UTC）。
+SQLite 使用 `modernc.org/sqlite`。DSN 里每个 pragma 单独写成一个 `_pragma=` 参数：`file:{data-dir}/amber.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_txlock=immediate`。`serve` 创建数据目录后以非阻塞方式独占 `serve.lock`，随后才打开数据库、清理孤儿目录和恢复任务。锁文件保留在原位置，操作系统在进程退出时释放锁，同目录的第二个服务立即报告路径。`passwd` 可在服务运行期间打开数据库。全程使用一个 `*sql.DB`。时间一律存 INTEGER（Unix 秒，UTC）。
 
 `bookmarks` 和 `snapshots` 的主键用 `AUTOINCREMENT`。SQLite 在没有它时会复用最大的 rowid：删除最新快照后再抓一次，新快照会拿到同一个 id，旧的版本链接会指向另一份存档，`data/snapshots/{bookmark_id}/` 下残留的目录也会和新书签混在一起。
 
@@ -218,7 +218,7 @@ CREATE UNIQUE INDEX uq_jobs_active ON jobs(kind, bookmark_id, IFNULL(snapshot_id
 
 - chromedp 通过带大小限制的调试管道连接一个按需启动的 Chromium 进程，空闲 10 分钟后关闭，下次再启动。
 - 检测到浏览器崩溃（allocator ctx 结束）时标记失效，下次任务重建。
-- 快照 worker 数控制并发，默认 2。user-data-dir 使用临时目录，关闭时删除。
+- 快照 worker 数控制并发，默认 2。user-data-dir 使用前缀为 `amber-chromium-` 的临时目录，关闭时删除。
 - 浏览器保留沙箱。Linux 上请用普通用户运行；以 root 抓取时，任务会提示原因。
 
 ## 4. 任务调度
@@ -267,7 +267,7 @@ LIMIT 20
 
 ## 5. LLM 摘要
 
-- **配置**：base URL、模型、API key 三者都非空才算“已配置”。key 取环境变量 `BOOKMARK_LLM_API_KEY`，没有时取库里保存的。base URL 保存时去掉末尾 `/`，不自动补 `/v1`，只接受 http/https，不含账号、查询串和片段。
+- **配置**：base URL、模型、API key 三者都非空才算“已配置”。key 取环境变量 `AMBER_LLM_API_KEY`，没有时取库里保存的。base URL 保存时去掉末尾 `/`，不自动补 `/v1`，只接受 http/https，不含账号、查询串和片段。
 - **输入**：目标快照（默认最新快照）的 `snapshots.text`，加上标题和 URL。
 - **截断**：按字符计，不引入 tokenizer。默认 `llm_max_input_chars=16000`，可配置。保留开头部分，尽量在段落边界切断，记录 `truncated`，并在提示词里注明"内容已截断"。不做分块的 map-reduce。
 - **触发**：
@@ -329,7 +329,7 @@ LIMIT 20
 
 - **首次启动**：settings 里没有密码哈希时，生成一次性 setup token（32 字节随机，只在内存中保存），打印到日志，类似 Jupyter 的做法。用户访问 `/setup`，输入 token、用户名和密码完成设置。
 - **setup 的原子性**：检查"还没有密码哈希"和写入用户名、密码哈希必须在同一个事务里，否则并发提交会出现竞态。
-- **重置**：`bookmark passwd --data-dir ...` 子命令从 stdin 读新密码，写入哈希并清空 sessions 表和 api_tokens 表。库里没有 `admin_username` 时（例如全新的库），子命令同时要求输入用户名。
+- **重置**：`amber passwd --data-dir ...` 子命令从 stdin 读新密码，写入哈希并清空 sessions 表和 api_tokens 表。库里没有 `admin_username` 时（例如全新的库），子命令同时要求输入用户名。
 - **哈希**：argon2id（`golang.org/x/crypto/argon2`），参数 m=64MiB、t=2、p=1，以 PHC 字符串存储（参数随哈希保存，便于以后调整），用 `subtle.ConstantTimeCompare` 比较。选 argon2id 而不是 bcrypt，是因为 bcrypt 有 72 字节截断问题。
 - **登录限速**：在内存中做全局计数。1 分钟内失败 10 次后返回 429，持续 1 分钟。单用户场景按全局计数即可，不需要按 IP 区分，也就不必处理反向代理的 IP 问题。
   - 已知取舍：服务暴露在公网时，任何人每分钟发 10 次错误密码就能让管理员暂时登录不了。自托管单用户场景接受这一点。
@@ -338,7 +338,7 @@ LIMIT 20
   - 先过限速检查，再计算哈希。哈希计算用容量为 2 的信号量限制并发，因为每次 argon2id 占用约 64MiB，并发请求不加限制会耗尽内存。
 - **会话**：
   - 32 字节随机 token，库里只存 sha256。
-  - Cookie 名为 `bookmark_session`，属性 `HttpOnly; SameSite=Lax; Path=/`，不设 Domain，有效期 30 天，滑动续期（超过 1 天才更新 `last_seen_at`，同时重发 cookie）。
+  - Cookie 名为 `amber_session`，属性 `HttpOnly; SameSite=Lax; Path=/`，不设 Domain，有效期 30 天，滑动续期（超过 1 天才更新 `last_seen_at`，同时重发 cookie）。
   - `Secure` 默认自动判断：`r.TLS != nil`，或开启 `--trust-proxy` 时 `X-Forwarded-Proto=https`。可以用 `--cookie-secure=true|false` 强制。
   - 修改密码时作废其他所有会话。
 - **插件令牌**：
@@ -376,8 +376,8 @@ LIMIT 20
   - IPv4 映射地址 `::ffff:0:0/96` 先用 `netip.Addr.Unmap()` 还原成 IPv4，再按 IPv4 表判断。
 - **允许名单的影响范围**：名单对浏览器里所有页面的请求都生效，不只是收藏的那个内网书签。放行 `192.168.1.0/24` 后，被抓取的外网页面里的 JS 也能访问这个网段。只收藏内网页面时，名单越窄越好。
 - **配置**（启动参数或环境变量，不放在 UI 里，这样会话被盗也不能改）：
-  - `BOOKMARK_ALLOW_PRIVATE_NETWORK=false`
-  - `BOOKMARK_ALLOWED_HOSTS=nas.lan,192.168.1.0/24`，按主机名或 CIDR 放行，适合收藏内网页面。
+  - `AMBER_ALLOW_PRIVATE_NETWORK=false`
+  - `AMBER_ALLOWED_HOSTS=nas.lan,192.168.1.0/24`，按主机名或 CIDR 放行，适合收藏内网页面。
 - **为什么不用 CDP `Fetch.requestPaused` 拦截**：它在 Go 里解析 DNS，Chrome 再自己解析一次，存在 rebinding 的时间差。每个请求还要一次 CDP 往返，也覆盖不了 WebRTC。代理方案大约 150 行代码，更可靠。
 - LLM 的 base URL 由管理员配置，不受 SSRF 策略限制。
 
@@ -475,16 +475,16 @@ LIMIT 20
 
 | 参数 | 环境变量 | 默认值 |
 |---|---|---|
-| `--listen` | `BOOKMARK_LISTEN` | `127.0.0.1:8080` |
-| `--data-dir` | `BOOKMARK_DATA_DIR` | `./data`（目录权限 0700，数据库 0600） |
+| `--listen` | `AMBER_LISTEN` | `127.0.0.1:8080` |
+| `--data-dir` | `AMBER_DATA_DIR` | `./data`（目录权限 0700，数据库 0600） |
 | `--chrome-path` | | 空，依次在 PATH 寻找独立 Headless Shell、系统 Chromium 或 Chrome；显式路径优先 |
 | `--snapshot-concurrency` | | 2 |
 | `--dev` | | 关。开发模式：自动更新间隔下限放宽到 1 分钟，调度每 10 秒检查一次，启动时打印警告。`make dev-api` 默认带上，不要用于生产 |
-| `--allow-private-network` / `--allowed-hosts` | `BOOKMARK_ALLOW_PRIVATE_NETWORK` / `BOOKMARK_ALLOWED_HOSTS` | 拦截私有地址 |
+| `--allow-private-network` / `--allowed-hosts` | `AMBER_ALLOW_PRIVATE_NETWORK` / `AMBER_ALLOWED_HOSTS` | 拦截私有地址 |
 | `--trust-proxy` | | 关 |
 | `--cookie-secure` | | auto |
 | `--user-agent` | | 普通 Chrome UA |
-| | `BOOKMARK_LLM_API_KEY` | 空（只提供环境变量，不提供命令行参数，避免通过 `ps` 或 `/proc/*/cmdline` 泄露） |
+| | `AMBER_LLM_API_KEY` | 空（只提供环境变量，不提供命令行参数，避免通过 `ps` 或 `/proc/*/cmdline` 泄露） |
 
 **运行时设置**（存在 SQLite 的 settings 表，在 UI 中修改）：全局快照间隔、出站代理（`proxy_url`）、自动摘要开关、LLM 的 base URL、模型、key、最大输入字符数、摘要语言（默认简体中文）、摘要提示词。
 
@@ -493,7 +493,7 @@ LIMIT 20
 **LLM key 的存放**：key 不能包含控制字符（换行、制表符、NUL 等），否则请求头非法；设置页保存时返回 400，环境变量里有则启动报错退出。
 
 - 默认明文存在 settings 表，依赖数据目录权限保护。加密密钥只能放在同一台机器上，加密只是形式。
-- 设置了 `BOOKMARK_LLM_API_KEY` 时以它为准，UI 显示"由环境变量提供"且不可编辑。
+- 设置了 `AMBER_LLM_API_KEY` 时以它为准，UI 显示"由环境变量提供"且不可编辑。
 - 任何 API 都不返回完整 key，日志里也不记录。
 
 ## 12. 构建、开发与测试
@@ -502,22 +502,22 @@ LIMIT 20
 
 - `web-install`：`cd web && pnpm install --frozen-lockfile`
 - `web-build`：`cd web && pnpm build`
-- `build`：先 `web-build`，再 `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/bookmark ./cmd/bookmark`
+- `build`：先 `web-build`，再 `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/amber ./cmd/amber`
 - `ensure-dist`：`web/dist/index.html` 不存在时写占位 index.html
 - `test`：先 `ensure-dist`，再 `go test ./...`，再 `cd web && pnpm typecheck && pnpm test`
-- `test-chrome`：先构建发布二进制，再运行浏览器抓取及完整服务测试
+- `test-chrome`：先构建发布二进制，再以 `AMBER_TEST_CHROME=1` 运行浏览器抓取及完整服务测试
 - `lint`：`gofmt -l`、`go vet ./...`、`pnpm lint`
-- `dev-api`：`go run ./cmd/bookmark --data-dir ./data-dev`
+- `dev-api`：`go run ./cmd/amber --data-dir ./data-dev --dev`
 - `dev-web`：`cd web && pnpm dev`
-- `image`：`$(CONTAINER) build --build-arg VERSION=$(VERSION)`，打 `$(IMAGE):$(VERSION)` 和 `$(IMAGE):latest` 两个标签。`CONTAINER` 默认 `docker`，可传 `podman`。本机 `go env GOPROXY` 有值时作为 `GOPROXY` 构建参数传入，也可以用 `make image GOPROXY=...` 覆盖
+- `image`：`$(CONTAINER) build --build-arg VERSION=$(VERSION)`，打 `$(IMAGE):$(VERSION)` 和 `$(IMAGE):latest` 两个标签。`CONTAINER` 默认 `docker`，可传 `podman`。`IMAGE` 默认为 `amber`。本机 `go env GOPROXY` 有值时作为 `GOPROXY` 构建参数传入，也可以用 `make image GOPROXY=...` 覆盖
 
 ### 容器镜像
 
 `Dockerfile` 分三阶段：`node:24-trixie-slim` 用 corepack 启用 `packageManager` 声明的 pnpm 版本构建前端；`golang:1.27.1-trixie` 用与 `build` 目标相同的参数编译，版本号通过 `ARG VERSION` 传入（构建上下文不含 `.git`）；运行阶段基于 `debian:trixie-slim`。
 
 - 运行阶段安装 Debian 的 `chromium-headless-shell`（有安全更新，可执行文件在 PATH 中，`browserPath` 自动找到）、`ca-certificates` 和 `fonts-noto-cjk`。没有中文字体时截图里的中文显示为方块。
-- 以固定 UID/GID 10001 的非 root 用户运行，保留 Chromium 沙箱，不加 `--no-sandbox`。
-- `BOOKMARK_LISTEN=0.0.0.0:8080`、`BOOKMARK_DATA_DIR=/data`，`/data` 声明为卷，属主 10001，权限 0700。挂载宿主目录时，目录属主要是 10001，或用 `--user` 指定与宿主目录属主一致的 UID。
+- 以固定 UID/GID 10001 的非 root 用户和组 `amber` 运行，主目录为 `/home/amber`，入口为 `/usr/local/bin/amber`。保留 Chromium 沙箱，不加 `--no-sandbox`。
+- `AMBER_LISTEN=0.0.0.0:8080`、`AMBER_DATA_DIR=/data`，`/data` 声明为卷，属主 10001，权限 0700。挂载宿主目录时，目录属主要是 10001，或用 `--user` 指定与宿主目录属主一致的 UID。
 - 不设 HEALTHCHECK，镜像里没有 curl，也不为此增加子命令。
 - 镜像不自动更新 Chromium，需要定期重建拿到安全更新。
 - `.dockerignore` 排除 `.git`、`.claude`、`node_modules`、`dist`、`bin`、数据目录和文档。
@@ -546,7 +546,7 @@ Vite 跑在 5173，`server.proxy` 把 `/api`、`/archive` 和 `/healthz` 转发�
 
 ### 需要 Chrome 的测试
 
-- `make test-chrome` 对 PATH 中可用的独立 Shell 和系统 Chromium 分别执行抓取用例。可用 `BOOKMARK_TEST_CHROME_PATH` 固定可执行路径。普通测试只编译这些用例。
+- `make test-chrome` 对 PATH 中可用的独立 Shell 和系统 Chromium 分别执行抓取用例。可用 `AMBER_TEST_CHROME_PATH` 固定可执行路径。普通测试只编译这些用例。
 - 受控样页覆盖 JS、滚动懒加载、主文档重定向、附件和策略拒绝。服务测试用独立数据目录启动构建产物，在浏览器中验证新建、轮询、去重、版本切换、离线重开和删除，并在抓取途中终止服务后用同一数据目录重启。
 
 ### 前端
@@ -565,7 +565,7 @@ Vite 跑在 5173，`server.proxy` 把 `/api`、`/archive` 和 `/healthz` 转发�
 - **阶段 3：定时自动更新、每书签覆盖间隔、重试、设置页和任务列表**
   - 验证：用注入时钟的单测。用 `--dev`（`make dev-api`）把书签间隔设成 1 分钟，观察连续抓取和"未变化"去重。断网验证退避重试，失败后在任务页重试。
 - **阶段 4：LLM 摘要**（自动和手动，关联快照版本）
-  - 验证：httptest 单测。配置真实端点后点"测试连接"。新快照自动生成摘要（列表卡片不刷新页面就出现片段），未变化时不生成。对历史版本重新生成摘要。把 key 改错，任务因 401 直接失败不重试，任务页能看到原因。用 `BOOKMARK_LLM_API_KEY` 启动，设置页显示“由环境变量提供”且不可编辑。超长正文触发截断，摘要旁显示“内容已截断”。把库里的 `llm_max_input_chars` 改成非数字，设置页仍能打开并显示警告，保存一次后恢复。
+  - 验证：httptest 单测。配置真实端点后点"测试连接"。新快照自动生成摘要（列表卡片不刷新页面就出现片段），未变化时不生成。对历史版本重新生成摘要。把 key 改错，任务因 401 直接失败不重试，任务页能看到原因。用 `AMBER_LLM_API_KEY` 启动，设置页显示“由环境变量提供”且不可编辑。超长正文触发截断，摘要旁显示“内容已截断”。把库里的 `llm_max_input_chars` 改成非数字，设置页仍能打开并显示警告，保存一次后恢复。
 - **阶段 5：Netscape 书签 HTML 导入导出和快照正文全文搜索**
   - 先实现导入导出的后端和接口测试，再接入前端。全文搜索用 FTS5，已确认 `modernc.org/sqlite v1.64.0` 支持 FTS5 和 trigram，能匹配中文子串。
   - 每个书签只保留最近 N 个版本暂缓。
@@ -573,7 +573,7 @@ Vite 跑在 5173，`server.proxy` 把 `/api`、`/archive` 和 `/healthz` 转发�
 
 - **阶段 6：容器镜像**
   - 内容：`Dockerfile`、`.dockerignore`、Makefile 的 `image` 目标，见第 12 节。
-  - 验证：`make test`、`make lint` 不受影响。`make image CONTAINER=podman` 成功。分别用具名卷和宿主目录挂载启动：`/healthz` 返回 200，日志里有 setup token，完成 setup 和登录，抓取一个中文公网页面成功且截图中文正常，`exec` 进容器运行 `bookmark passwd --data-dir /data` 可用。同一个卷再启动第二个容器时被单实例锁拒绝。
+  - 验证：`make test`、`make lint` 不受影响。`make image CONTAINER=podman` 成功。分别用具名卷和宿主目录挂载启动：`/healthz` 返回 200，日志里有 setup token，完成 setup 和登录，抓取一个中文公网页面成功且截图中文正常，`exec` 进容器运行 `amber passwd --data-dir /data` 可用。同一个卷再启动第二个容器时被单实例锁拒绝。
 
 - **阶段 7：浏览器插件**
   - 内容：迁移 0004 和令牌鉴权、令牌管理接口、`lookup` 和 `uploads` 接口、设置页令牌管理、`extension/`，见第 7、9、14 节。
@@ -589,9 +589,9 @@ Vite 跑在 5173，`server.proxy` 把 `/api`、`/archive` 和 `/healthz` 转发�
 
 ### 插件（`extension/`）
 
-- Manifest V3，纯 JS、HTML、CSS，不引入依赖和构建步骤。文件：`manifest.json`、`background.js`（service worker）、`common.js`（API 请求和注入页面的读取函数）、`popup.html/js`、`options.html/js`、`style.css`、`icons/`、`README.md`（安装说明）。同一份代码同时用于 Chromium 和 Firefox，最低 Chrome 121、Firefox 140（ESR）。
+- 插件名为 Amber，使用 Manifest V3，纯 JS、HTML、CSS，不引入依赖和构建步骤。文件：`manifest.json`、`background.js`（service worker）、`common.js`（API 请求和注入页面的读取函数）、`popup.html/js`、`options.html/js`、`style.css`、`icons/`、`README.md`（安装说明）。同一份代码同时用于 Chromium 和 Firefox，最低 Chrome 121、Firefox 140（ESR）。
 - Firefox 兼容：
-  - `background` 同时写 `service_worker` 和 `scripts`（Chrome 121 起忽略 `scripts`，Firefox 只认 `scripts`），`type: "module"`。`browser_specific_settings.gecko` 写固定 id 和 `strict_min_version`。
+  - `background` 同时写 `service_worker` 和 `scripts`（Chrome 121 起忽略 `scripts`，Firefox 只认 `scripts`），`type: "module"`。`browser_specific_settings.gecko` 写固定 id `amber@extension.local` 和 `strict_min_version`。
   - 统一用 `chrome.*` 命名空间（Firefox 也提供）。以 `chrome.pageCapture` 是否存在判断能否插件抓取，不能时隐藏该选项，默认服务器抓取。
   - Firefox 没有 `pageCapture` 权限，manifest 里的该项会被忽略并给出警告，不影响载入。
 - 权限：`activeTab`、`pageCapture`、`scripting`、`storage`、`cookies`。`optional_host_permissions` 为 `*://*/*`（Chromium 只允许申请被声明模式覆盖的模式，分开写 http 和 https 无法覆盖 `*://*.{scope}/*`），选项页保存时用 `chrome.permissions.request` 只申请所填后端的主机权限（需要用户手势，所以在保存按钮的点击里调用）。Firefox 的主机权限匹配模式只写协议和主机名，适用于后端和当前页面的授权。实际请求仍使用原地址及其端口。

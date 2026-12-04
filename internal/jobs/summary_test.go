@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"bookmark/internal/llm"
-	"bookmark/internal/store"
+	"github.com/Rehtt/Amber/internal/llm"
+	"github.com/Rehtt/Amber/internal/store"
 )
 
 // fakeSummarizer 按脚本返回结果。block 非空时，Summarize 会等它被关闭或 ctx 取消。

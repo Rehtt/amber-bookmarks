@@ -1,6 +1,9 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+CONTAINER ?= docker
+IMAGE ?= bookmark
+GOPROXY ?= $(shell go env GOPROXY 2>/dev/null)
 
-.PHONY: web-install web-build build ensure-dist test test-chrome lint dev-api dev-web
+.PHONY: web-install web-build build image ensure-dist test test-chrome lint dev-api dev-web
 
 web-install:
 	cd web && pnpm install --frozen-lockfile
@@ -10,6 +13,9 @@ web-build:
 
 build: web-build
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/bookmark ./cmd/bookmark
+
+image:
+	$(CONTAINER) build --build-arg VERSION=$(VERSION) $(if $(GOPROXY),--build-arg GOPROXY=$(GOPROXY)) -t $(IMAGE):$(VERSION) -t $(IMAGE):latest .
 
 # go:embed 要求 web/dist 下至少有一个文件。缺少 index.html 时写占位页，发布构建总是先跑 web-build。
 ensure-dist:

@@ -1,0 +1,11 @@
+.git
+.claude
+.agents
+.aws
+.codex
+web/node_modules
+web/dist
+bin
+data
+data-dev
+**/*.md

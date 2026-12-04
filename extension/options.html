@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>书签设置</title>
+    <link rel="stylesheet" href="style.css">
+    <script type="module" src="options.js"></script>
+  </head>
+  <body class="options">
+    <main>
+      <h1>书签设置</h1>
+      <form>
+        <fieldset id="settings" disabled>
+          <label for="server">后端地址</label>
+          <input id="server" type="url" placeholder="https://bookmarks.example.com" required>
+          <p id="insecure" class="warning" role="status" hidden>此地址使用 HTTP，插件令牌会明文传输。</p>
+          <label for="token">插件令牌</label>
+          <input id="token" type="password" autocomplete="off" spellcheck="false" required>
+          <button id="save" type="submit">保存设置</button>
+        </fieldset>
+      </form>
+      <p id="status" class="status" role="status"></p>
+    </main>
+  </body>
+</html>

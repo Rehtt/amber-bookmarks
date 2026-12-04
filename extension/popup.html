@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <title>书签</title>
+    <link rel="stylesheet" href="style.css">
+    <script type="module" src="popup.js"></script>
+  </head>
+  <body class="popup">
+    <main>
+      <header>
+        <h1>书签</h1>
+        <button id="options" class="text-button" type="button">打开设置</button>
+      </header>
+      <p id="status" class="status" role="status">正在查找书签…</p>
+      <form id="bookmark-form" hidden>
+        <section id="existing" hidden>
+          <h2 id="bookmark-title"></h2>
+          <p id="bookmark-tags" class="muted" hidden></p>
+          <a id="details">打开详情</a>
+        </section>
+        <fieldset id="fields" disabled>
+          <div id="editor">
+            <label for="title">标题</label>
+            <input id="title" type="text">
+            <label for="description">描述</label>
+            <textarea id="description" rows="3"></textarea>
+            <label for="tags">标签</label>
+            <input id="tags" type="text" list="tag-suggestions" placeholder="用逗号分隔" autocomplete="off">
+            <datalist id="tag-suggestions"></datalist>
+            <p id="tag-status" class="muted" role="status" hidden></p>
+          </div>
+          <label for="snapshot-mode">快照方式</label>
+          <select id="snapshot-mode">
+            <option value="extension">插件抓取</option>
+            <option value="server">服务器抓取</option>
+            <option value="none">不抓取</option>
+          </select>
+          <button id="save" type="submit">保存书签</button>
+        </fieldset>
+      </form>
+      <p id="progress" class="status muted" role="status"></p>
+      <aside id="recent" hidden>
+        <p id="recent-message" role="status"></p>
+        <a id="recent-details">打开详情</a>
+      </aside>
+    </main>
+  </body>
+</html>

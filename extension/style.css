@@ -1,0 +1,74 @@
+:root {
+  color-scheme: light dark;
+  font: 14px/1.5 system-ui, sans-serif;
+  color: #17251f;
+  background: #f8faf9;
+  --accent: #146245;
+  --accent-text: #fff;
+  --muted: #52635a;
+  --border: #bbc9c1;
+  --field: #fff;
+  --error: #a52723;
+  --warning: #855600;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color: #e0ebe5;
+    background: #18221e;
+    --accent: #87d6b3;
+    --accent-text: #16251d;
+    --muted: #afc0b6;
+    --border: #516359;
+    --field: #1f2d26;
+    --error: #ffaaa5;
+    --warning: #f6cd84;
+  }
+}
+
+body { margin: 0; }
+main { padding: 16px; }
+.popup { width: 360px; }
+.options main { max-width: 440px; margin: 40px auto; }
+header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+h1 { margin: 0 0 12px; font-size: 20px; }
+h2 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+p { margin: 4px 0; overflow-wrap: anywhere; }
+a { color: var(--accent); cursor: pointer; }
+fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+label { display: block; margin: 12px 0 4px; font-weight: 600; }
+
+input, textarea, select {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--field);
+  color: inherit;
+  font: inherit;
+}
+
+textarea { resize: vertical; }
+button { font: inherit; cursor: pointer; }
+button[type="submit"] {
+  width: 100%;
+  margin-top: 12px;
+  padding: 7px 12px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+button:disabled { opacity: .6; cursor: default; }
+.text-button { padding: 0; border: 0; background: none; color: var(--accent); }
+.muted { color: var(--muted); }
+.status { margin: 8px 0 0; }
+.status:empty { display: none; }
+.error { color: var(--error); }
+.warning { margin-top: 8px; color: var(--warning); }
+#recent { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--border); }
+[hidden] { display: none !important; }

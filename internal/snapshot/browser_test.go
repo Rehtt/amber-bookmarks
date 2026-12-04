@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Rehtt/Amber/internal/netguard"
+	"github.com/rehtt/amber-bookmarks/internal/netguard"
 )
 
 func TestBrowserSelection(t *testing.T) {

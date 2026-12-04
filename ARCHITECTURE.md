@@ -8,12 +8,12 @@
 - 单用户自托管。
 - LLM 使用 OpenAI 兼容接口。
 - 存储为 SQLite（纯 Go 驱动，无 CGO）加本地文件。
-- Go module 路径为 `github.com/Rehtt/Amber`，默认监听 `127.0.0.1:8080`。
+- Go module 路径为 `github.com/rehtt/amber-bookmarks`，默认监听 `127.0.0.1:8080`。
 
 ## 1. 目录结构
 
 ```
-Amber/
+amber-bookmarks/
 ├── go.mod                 # 单一模块，位于仓库根目录
 ├── Makefile
 ├── Dockerfile  .dockerignore   # 容器镜像（第 12 节）

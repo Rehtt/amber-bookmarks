@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Rehtt/Amber/internal/snapshot"
-	"github.com/Rehtt/Amber/internal/store"
+	"github.com/rehtt/amber-bookmarks/internal/snapshot"
+	"github.com/rehtt/amber-bookmarks/internal/store"
 )
 
 type testClock struct {

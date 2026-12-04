@@ -21,15 +21,15 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/Rehtt/Amber/internal/auth"
-	"github.com/Rehtt/Amber/internal/config"
-	"github.com/Rehtt/Amber/internal/httpapi"
-	"github.com/Rehtt/Amber/internal/jobs"
-	"github.com/Rehtt/Amber/internal/llm"
-	"github.com/Rehtt/Amber/internal/netguard"
-	"github.com/Rehtt/Amber/internal/snapshot"
-	"github.com/Rehtt/Amber/internal/store"
-	"github.com/Rehtt/Amber/web"
+	"github.com/rehtt/amber-bookmarks/internal/auth"
+	"github.com/rehtt/amber-bookmarks/internal/config"
+	"github.com/rehtt/amber-bookmarks/internal/httpapi"
+	"github.com/rehtt/amber-bookmarks/internal/jobs"
+	"github.com/rehtt/amber-bookmarks/internal/llm"
+	"github.com/rehtt/amber-bookmarks/internal/netguard"
+	"github.com/rehtt/amber-bookmarks/internal/snapshot"
+	"github.com/rehtt/amber-bookmarks/internal/store"
+	"github.com/rehtt/amber-bookmarks/web"
 )
 
 // version 由构建时的 -ldflags "-X main.version=..." 注入。

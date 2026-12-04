@@ -2,6 +2,8 @@
 
 后端使用 Go，前端使用 React、Vite 和 Tailwind CSS，前端依赖和构建脚本由 pnpm 管理。
 
+Go module 路径为 `github.com/rehtt/amber-bookmarks`。
+
 ## 功能约束
 
 开发或修改功能前，先查阅 [PROJECT.md](./PROJECT.md)，按其中记录的功能范围和行为要求实现。新增、调整或移除功能时，在同一次变更中同步更新对应的功能说明。

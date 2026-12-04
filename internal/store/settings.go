@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Rehtt/Amber/internal/netguard"
+	"github.com/rehtt/amber-bookmarks/internal/netguard"
 )
 
 const (

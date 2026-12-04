@@ -5,7 +5,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/Rehtt/Amber/internal/store"
+	"github.com/rehtt/amber-bookmarks/internal/store"
 
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"

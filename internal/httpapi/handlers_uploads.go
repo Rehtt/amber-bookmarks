@@ -14,8 +14,8 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/Rehtt/Amber/internal/snapshot"
-	"github.com/Rehtt/Amber/internal/store"
+	"github.com/rehtt/amber-bookmarks/internal/snapshot"
+	"github.com/rehtt/amber-bookmarks/internal/store"
 )
 
 const maxUploadBytes = 200 << 20

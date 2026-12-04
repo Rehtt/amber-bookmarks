@@ -6,8 +6,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/Rehtt/Amber/internal/auth"
-	"github.com/Rehtt/Amber/internal/store"
+	"github.com/rehtt/amber-bookmarks/internal/auth"
+	"github.com/rehtt/amber-bookmarks/internal/store"
 )
 
 func (s *server) handleListAPITokens(w http.ResponseWriter, r *http.Request) {

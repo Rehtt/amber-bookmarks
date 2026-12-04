@@ -1,4 +1,4 @@
-module github.com/Rehtt/Amber
+module github.com/rehtt/amber-bookmarks
 
 go 1.27.1
 

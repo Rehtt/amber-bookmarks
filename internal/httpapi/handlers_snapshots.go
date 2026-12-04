@@ -9,8 +9,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/Rehtt/Amber/internal/snapshot"
-	"github.com/Rehtt/Amber/internal/store"
+	"github.com/rehtt/amber-bookmarks/internal/snapshot"
+	"github.com/rehtt/amber-bookmarks/internal/store"
 )
 
 func resourceID(w http.ResponseWriter, r *http.Request) (int64, bool) {

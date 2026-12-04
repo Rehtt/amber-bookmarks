@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/Rehtt/Amber/internal/jobs"
-	"github.com/Rehtt/Amber/internal/store"
+	"github.com/rehtt/amber-bookmarks/internal/jobs"
+	"github.com/rehtt/amber-bookmarks/internal/store"
 )
 
 const snippetChars = 120

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目状态
 
-网络书签项目。已完成阶段 0（骨架）、阶段 1（认证、书签和标签 CRUD、LIKE 搜索、列表和详情页）、阶段 2（手动快照、持久化队列、SSRF 代理和存档查看器）、阶段 3（定时自动更新、设置页和任务页）、阶段 4（LLM 摘要）以及阶段 5（Netscape 书签 HTML 导入导出、快照正文全文搜索）。"每个书签只保留最近 N 个版本"暂缓。各阶段说明见 `ARCHITECTURE.md` 第 13 节。
+网络书签项目。已完成阶段 0（骨架）、阶段 1（认证、书签和标签 CRUD、LIKE 搜索、列表和详情页）、阶段 2（手动快照、持久化队列、SSRF 代理和存档查看器）、阶段 3（定时自动更新、设置页和任务页）、阶段 4（LLM 摘要）、阶段 5（Netscape 书签 HTML 导入导出、快照正文全文搜索）以及阶段 6（容器镜像）。"每个书签只保留最近 N 个版本"暂缓。各阶段说明见 `ARCHITECTURE.md` 第 13 节。
 
 技术栈：后端 Go，前端 React + Vite + Tailwind CSS，前端依赖和构建脚本由 pnpm 管理。
 
@@ -16,6 +16,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | `make build` | 先构建前端，再编译出唯一产物 `bin/bookmark`（`CGO_ENABLED=0`） |
 | `make test` | `go test ./...`，再跑前端 `typecheck` 和 `test`。`web/dist` 缺失时自动写占位页 |
 | `make test-chrome` | 构建服务，运行真实浏览器抓取和查看器测试；通过 PATH 或 `BOOKMARK_TEST_CHROME_PATH` 提供浏览器 |
+| `make image` | 构建容器镜像，`CONTAINER=podman` 可换用 podman |
 | `make lint` | `gofmt -l`、`go vet ./...`、`pnpm lint` |
 | `make dev-api` | 运行后端，监听 `127.0.0.1:8080`，数据目录 `./data-dev`，带 `--dev`（自动更新间隔下限 1 分钟，调度每 10 秒检查一次） |
 | `make dev-web` | 运行 Vite 开发服务器（5173），把 `/api`、`/archive`、`/healthz` 转发到 8080 |

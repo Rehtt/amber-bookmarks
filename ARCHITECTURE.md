@@ -16,6 +16,7 @@
 bookmark/
 ├── go.mod                 # 单一模块，位于仓库根目录
 ├── Makefile
+├── Dockerfile  .dockerignore   # 容器镜像（第 12 节）
 ├── cmd/bookmark/main.go   # 子命令 serve（默认）/ passwd / version，组装依赖
 ├── internal/
 │   ├── config/            # flag + 环境变量解析
@@ -483,6 +484,18 @@ LIMIT 20
 - `lint`：`gofmt -l`、`go vet ./...`、`pnpm lint`
 - `dev-api`：`go run ./cmd/bookmark --data-dir ./data-dev`
 - `dev-web`：`cd web && pnpm dev`
+- `image`：`$(CONTAINER) build --build-arg VERSION=$(VERSION)`，打 `$(IMAGE):$(VERSION)` 和 `$(IMAGE):latest` 两个标签。`CONTAINER` 默认 `docker`，可传 `podman`。本机 `go env GOPROXY` 有值时作为 `GOPROXY` 构建参数传入，也可以用 `make image GOPROXY=...` 覆盖
+
+### 容器镜像
+
+`Dockerfile` 分三阶段：`node:24-trixie-slim` 用 corepack 启用 `packageManager` 声明的 pnpm 版本构建前端；`golang:1.27.1-trixie` 用与 `build` 目标相同的参数编译，版本号通过 `ARG VERSION` 传入（构建上下文不含 `.git`）；运行阶段基于 `debian:trixie-slim`。
+
+- 运行阶段安装 Debian 的 `chromium-headless-shell`（有安全更新，可执行文件在 PATH 中，`browserPath` 自动找到）、`ca-certificates` 和 `fonts-noto-cjk`。没有中文字体时截图里的中文显示为方块。
+- 以固定 UID/GID 10001 的非 root 用户运行，保留 Chromium 沙箱，不加 `--no-sandbox`。
+- `BOOKMARK_LISTEN=0.0.0.0:8080`、`BOOKMARK_DATA_DIR=/data`，`/data` 声明为卷，属主 10001，权限 0700。挂载宿主目录时，目录属主要是 10001，或用 `--user` 指定与宿主目录属主一致的 UID。
+- 不设 HEALTHCHECK，镜像里没有 curl，也不为此增加子命令。
+- 镜像不自动更新 Chromium，需要定期重建拿到安全更新。
+- `.dockerignore` 排除 `.git`、`.claude`、`node_modules`、`dist`、`bin`、数据目录和文档。
 
 ### 开发模式
 
@@ -533,6 +546,10 @@ Vite 跑在 5173，`server.proxy` 把 `/api`、`/archive` 和 `/healthz` 转发�
   - 每个书签只保留最近 N 个版本暂缓。
   - 验证：单测覆盖文件夹转标签、重复 URL 合并、导出转义和往返、FTS 索引随插入和删除同步、FTS5 运算符和特殊字符不报错。用阶段 4 的程序建一个带快照的库，换新程序启动，`user_version` 变为 3 且 `backups/` 下有备份，能搜到旧快照独有的中文词，片段指向那个版本。用 curl 导入嵌套文件夹的文件，带 `Origin: http://evil` 时返回 403，导出响应是带日期文件名的附件。
 
+- **阶段 6：容器镜像**
+  - 内容：`Dockerfile`、`.dockerignore`、Makefile 的 `image` 目标，见第 12 节。
+  - 验证：`make test`、`make lint` 不受影响。`make image CONTAINER=podman` 成功。分别用具名卷和宿主目录挂载启动：`/healthz` 返回 200，日志里有 setup token，完成 setup 和登录，抓取一个中文公网页面成功且截图中文正常，`exec` 进容器运行 `bookmark passwd --data-dir /data` 可用。同一个卷再启动第二个容器时被单实例锁拒绝。
+
 ## 明确不做
 
-多用户、浏览器扩展、PDF 等非 HTML 内容抓取（明确报错）、版本间可视化 diff、向量检索和 RAG、流式 LLM 输出、配置文件、独立存档域名、数据加密存储、外部队列或 Redis、ORM 或 sqlc、Docker 镜像（可以以后补）、i18n。
+多用户、浏览器扩展、PDF 等非 HTML 内容抓取（明确报错）、版本间可视化 diff、向量检索和 RAG、流式 LLM 输出、配置文件、独立存档域名、数据加密存储、外部队列或 Redis、ORM 或 sqlc、i18n。

@@ -20,9 +20,14 @@ bookmark/
 ├── internal/
 │   ├── config/            # flag + 环境变量解析
 │   ├── store/             # SQLite 打开、迁移、全部查询（手写 database/sql）
-│   │   └── migrations/0001_init.sql ...
+│   │   ├── migrations/0001_init.sql ...
+│   │   ├── bookmark_transfer.go      # 批量导入、全量导出查询
+│   │   └── bookmark_transfer_test.go
 │   ├── auth/              # argon2id、会话、登录限速、鉴权中间件
 │   ├── httpapi/           # 路由、handler、JSON 工具、SPA 回退、存档文件服务
+│   │   ├── bookmark_html.go           # Netscape 书签 HTML 解析
+│   │   ├── handlers_transfer.go       # 书签导入、导出
+│   │   └── handlers_transfer_test.go
 │   ├── jobs/              # 持久化队列 worker 池 + 定时调度器
 │   ├── snapshot/          # 浏览器管理、抓取、MHTML 转单文件 HTML、清洗、正文提取、文件落盘
 │   ├── netguard/          # SSRF：IP 策略、拨号检查、本地转发代理
@@ -99,6 +104,8 @@ CREATE TABLE snapshots (               -- 只存成功且内容有变化的版�
   duration_ms INTEGER NOT NULL);
 CREATE INDEX idx_snapshots_bm_time ON snapshots(bookmark_id, captured_at DESC);
 
+CREATE VIRTUAL TABLE snapshots_fts USING fts5(text, content='snapshots', content_rowid='id', tokenize='trigram');
+
 CREATE TABLE summaries (
   id INTEGER PRIMARY KEY,
   bookmark_id INTEGER NOT NULL REFERENCES bookmarks(id) ON DELETE CASCADE,
@@ -125,6 +132,8 @@ CREATE UNIQUE INDEX uq_jobs_active ON jobs(kind, bookmark_id, IFNULL(snapshot_id
 ```
 
 `uq_jobs_active` 保证同一书签的同类活跃任务只有一个。snapshot 任务按书签去重，summarize 任务按（书签，快照版本）去重，所以对版本 A 重新生成摘要不会被版本 B 排队中的摘要挡掉。
+
+`snapshots_fts` 是以 `snapshots.id` 为 rowid 的 FTS5 外部内容表。迁移 `0003` 用 `rebuild` 回填已有正文。`snapshots` 的 `AFTER INSERT` 触发器写入索引，`AFTER DELETE` 触发器发送 FTS5 `delete` 命令，删除书签时的外键级联删除也会触发它。快照版本目前只插入或删除，因此没有 `AFTER UPDATE` 触发器。以后支持更新时须增加该触发器，用旧行删除索引项，再用新行写入。trigram 索引的磁盘空间约为正文大小的 3 倍，实际大小取决于正文内容。
 
 入队规则：
 
@@ -322,7 +331,7 @@ LIMIT 20
   - Cookie 名为 `bookmark_session`，属性 `HttpOnly; SameSite=Lax; Path=/`，不设 Domain，有效期 30 天，滑动续期（超过 1 天才更新 `last_seen_at`，同时重发 cookie）。
   - `Secure` 默认自动判断：`r.TLS != nil`，或开启 `--trust-proxy` 时 `X-Forwarded-Proto=https`。可以用 `--cookie-secure=true|false` 强制。
   - 修改密码时作废其他所有会话。
-- **CSRF**：使用 Go 1.25 起标准库提供的 `http.CrossOriginProtection`，它依据 `Sec-Fetch-Site` 和 `Origin`/`Host` 拒绝跨源的非安全方法，包括登录请求。另外要求写接口使用 `Content-Type: application/json`。不需要 CSRF token。
+- **CSRF**：使用 Go 1.25 起标准库提供的 `http.CrossOriginProtection`，它依据 `Sec-Fetch-Site` 和 `Origin`/`Host` 拒绝跨源的非安全方法，包括登录和导入请求。各接口按第 9 节校验请求的媒体类型。不需要 CSRF token。
 - **鉴权范围**：
   - 公开：`/api/auth/status`、`/api/auth/login`、`/api/auth/setup`、`/healthz`，以及 SPA 的 index.html 和 `/assets/*`（不含数据）。
   - 需要登录：其余所有 `/api/*` 和全部 `/archive/*`。
@@ -363,11 +372,13 @@ LIMIT 20
 | POST | /api/auth/login | 登录 |
 | POST | /api/auth/logout | 登出 |
 | POST | /api/auth/password | 修改密码（需要当前密码） |
-| GET | /api/bookmarks | `?q=&tag=&page=&page_size=&sort=`，q 对标题、URL、描述、标签做 LIKE 匹配。每项另带 `summary_snippet`（最新摘要压成一行，约 120 字符加省略号，没有摘要时省略）和 `active_summary_status`、`active_summary_run_at`（进行中的摘要任务，没有时省略；前端据此在摘要生成完成前继续轮询）|
+| GET | /api/bookmarks | `?q=&tag=&page=&page_size=&sort=`，q 对标题、URL、描述、标签做 LIKE 匹配。去掉首尾空白后，至少 3 个字符的查询也匹配全部历史快照正文。正文命中时附加 `text_snippet`（单行纯文本）、`text_snippet_snapshot_id`、`text_snippet_captured_at`（Unix 秒），均取自最新的命中版本。每项另带 `summary_snippet`（最新摘要压成一行，约 120 字符加省略号，没有摘要时省略）和 `active_summary_status`、`active_summary_run_at`（进行中的摘要任务，没有时省略，前端据此在摘要生成完成前继续轮询） |
 | POST | /api/bookmarks | `{url, title?, description?, tags[], snapshot_interval_minutes?, snapshot_now=true}`，URL 重复时返回 409 和已有 id |
 | GET | /api/bookmarks/{id} | 详情，含 `latest_snapshot` 和最近的 `latest_job`（无记录时为 null），以及 `latest_summary`（最新一个有摘要的版本的最新摘要，附 `snapshot_captured_at`）和 `latest_summary_job`（最新版本最近的摘要任务），无记录时为 null |
 | PATCH | /api/bookmarks/{id} | 修改字段、标签、间隔 |
 | DELETE | /api/bookmarks/{id} | 删除（级联删除文件） |
+| GET | /api/export | 下载全部书签的 Netscape HTML，文件名为 `bookmarks-YYYYMMDD.html` |
+| POST | /api/import | 上传 Netscape 书签 HTML，`multipart/form-data` 的文件字段为 `file`，可选 `snapshot_now=true`。返回 `{created,merged,skipped,errors:[{url,reason}]}` |
 | POST | /api/bookmarks/{id}/snapshots | 手动抓取，返回 202 和 job |
 | GET | /api/bookmarks/{id}/snapshots | `{items:[...]}`，按抓取时间和 ID 倒序，正文单独获取 |
 | POST | /api/bookmarks/{id}/summaries | `{snapshot_id?}`，生成或重新生成摘要，默认最新版本，返回 202 和任务。书签或版本不存在 404，LLM 未配置 409 `llm_not_configured`，没有快照 409 `no_snapshot` |
@@ -389,17 +400,22 @@ LIMIT 20
 - 路由使用 Go 1.22+ 的 `ServeMux` 方法模式，不引入 chi。兜底的 SPA handler 注册为 `"/"`（不带方法），因为 `"GET /"` 与 `"/api/"` 会被 `ServeMux` 判为冲突。非 GET/HEAD 请求由 SPA handler 自己返回 405。
 - 错误统一为 `{"error":{"code","message"}}`。`/api/` 兜底路由返回 JSON 404。
 - 请求与响应约定：
-  - 写接口要求 `Content-Type: application/json`，否则返回 415。body 上限 1MB，超过返回 413。不允许未知字段和 JSON 之后的多余内容，违反时返回 400。
+  - 接收 JSON 的写接口要求 `Content-Type: application/json`，否则返回 415。body 上限 1MB，超过返回 413。不允许未知字段和 JSON 之后的多余内容，违反时返回 400。
   - 跨源的非安全方法由 `http.CrossOriginProtection` 在最外层拒绝，返回 403 和 `cross_origin`。
   - 所有 `/api/*` 响应带 `Cache-Control: no-store`。未登录访问受保护接口返回 401。
   - 时间字段是 Unix 秒。列表为空时返回 `[]`，不返回 `null`。
 - 书签接口：
   - 新建时 `snapshot_now` 默认为 true。首次抓取任务与书签在同一 SQLite 事务内创建，提交后唤醒 worker。
   - `GET /api/bookmarks` 的 `sort` 取值为 `newest`（默认）、`oldest`、`title`。`page` 从 1 起，`page_size` 默认 20、上限 100。参数不合法返回 400。`q` 上限 200 个字符，`%`、`_`、`\` 按字面匹配。
+  - 正文搜索用 FTS5 trigram，将 q 作为字面短语匹配，含 NUL 的查询只走 LIKE。总数和分页共用筛选条件。正文片段按当前页批量查询，取抓取时间最新的命中版本，时间相同时取 ID 最大的版本。没有正文命中时省略三个片段字段。
   - 响应为 `{items,total,page,page_size}`。书签对象含 `id,url,title,description,tags,snapshot_interval_minutes,last_checked_at,last_snapshot_at,last_error,created_at,updated_at`。列表项有快照时附加 `latest_snapshot_id`，有活跃任务时附加 `active_job_status` 和 `active_job_run_at`（任务计划执行时间，Unix 秒；退避重试中的任务该时间在未来，前端据此决定轮询间隔）。
   - 编辑表单仅提交实际改动的字段，无改动时跳过请求。新建表单提交全部字段。`PATCH` 只修改请求里出现的字段。`snapshot_interval_minutes` 有三种状态：不出现表示不改，`null` 表示继承全局，数字表示覆盖。间隔只能是 `null`、`0` 或 60 到 525600。空 body 返回 400。
   - URL 重复返回 409：`{"error":{"code":"duplicate_url","message":...,"existing_id":N}}`。`PATCH` 改成别的书签的 URL 时同样返回 409。
   - 标题最多 500 个字符，描述最多 5000 个字符。
+- 导入导出接口：
+  - 导出返回 `text/html; charset=utf-8` 附件，以 `created_at`、`id` 升序排列。书签和标签在同一个读事务中查询，标签按每批 500 条书签加载。链接、标签、标题、描述均作 HTML 转义。
+  - 导入的请求体上限为 16 MiB，超过返回 413 `request_too_large`。媒体类型不符返回 415 `unsupported_media_type`。缺少文件字段或超过 20000 个带 `HREF` 的链接时返回 400 `invalid_request`。
+  - 使用 `golang.org/x/net/html` 解析文件，在一个写事务中创建书签、合并标签和写入可选的快照任务。新建书签的初始快照任务以 `create` 触发，提交后唤醒 worker。导入时忽略文件中的时间戳，避免新导入的书签立即集中到期。
 - 标签接口：`PATCH /api/tags/{id}` 返回 `{id,name,count,merged}`。`merged` 为 true 时，返回的是被并入的已有标签，`id` 与请求的不同。
 - 认证接口：setup 的 token 错误返回 403，已设置返回 409。登录失败返回 401，限速返回 429 和 `Retry-After`。改密码时当前密码错误返回 403，因为此时已登录。`/api/auth/status` 的响应是 `{setup_required, authenticated, username?}`。
 - **SPA 回退**，只对 GET 和 HEAD 生效：
@@ -416,15 +432,15 @@ LIMIT 20
   - 路由用 react-router（`BrowserRouter`）。
   - 数据请求用 TanStack Query：缓存、写后失效，以及任务排队或运行时用 `refetchInterval: 2000` 轮询状态。
   - 不用 Redux、Zustand、组件库或表单库。图标可选 lucide-react。UI 文案直接写中文。
-- **API 封装**：`src/api/client.ts`，相对路径 `fetch`，统一处理 JSON 和错误。收到 401 时跳转 `/login`。
+- **API 封装**：`src/api/client.ts`，相对路径 `fetch`，统一处理 JSON 和错误。导入使用 `FormData`，由浏览器设置带 boundary 的 `Content-Type`。收到 401 时跳转 `/login`。
 - **路由**：
   - `/login`、`/setup`
-  - `/`：书签列表，包括搜索框、标签侧栏、卡片（缩略图、标题、域名、标签、摘要片段、最后快照时间、任务状态）和"新建书签"对话框。
+  - `/`：书签列表，包括搜索框、标签侧栏、卡片（缩略图、标题、域名、标签、正文匹配片段、摘要片段、最后快照时间、任务状态）和"新建书签"对话框。正文匹配片段以纯文本显示，版本时间链接到命中的快照。
   - `/bookmarks/:id`：编辑字段、标签、自动更新间隔，最新摘要（含"重新生成"），快照时间线，"立即快照"按钮。
   - `/bookmarks/:id/snapshots/:sid`：查看器。分"页面存档（sandbox iframe）/ 截图 / 正文 / 摘要"四个标签页，可切换上一版或下一版、打开原网址、下载 MHTML。
   - `/tags`：重命名、删除标签。
   - `/jobs`：任务列表，显示任务类型（快照/摘要），按状态筛选，失败的可以重试，有活跃任务时轮询刷新。
-  - `/settings`：快照默认间隔、自动摘要开关、LLM 配置和测试、修改密码。
+  - `/settings`：快照默认间隔、自动摘要开关、LLM 配置和测试、书签导入导出、修改密码。导出通过同源下载链接，导入成功后使书签和标签查询失效，选择立即抓取时也使任务查询失效。
 - **主要组件**：`Layout`、`BookmarkCard`、`BookmarkForm`、`TagInput`（基于 `/api/tags` 自动补全）、`SnapshotTimeline`、`ArchiveFrame`（固定 sandbox 属性）、`SummaryPanel`、`JobStatusBadge`、`Pagination`。
 
 ## 11. 配置
@@ -512,7 +528,10 @@ Vite 跑在 5173，`server.proxy` 把 `/api`、`/archive` 和 `/healthz` 转发�
   - 验证：用注入时钟的单测。用 `--dev`（`make dev-api`）把书签间隔设成 1 分钟，观察连续抓取和"未变化"去重。断网验证退避重试，失败后在任务页重试。
 - **阶段 4：LLM 摘要**（自动和手动，关联快照版本）
   - 验证：httptest 单测。配置真实端点后点"测试连接"。新快照自动生成摘要（列表卡片不刷新页面就出现片段），未变化时不生成。对历史版本重新生成摘要。把 key 改错，任务因 401 直接失败不重试，任务页能看到原因。用 `BOOKMARK_LLM_API_KEY` 启动，设置页显示“由环境变量提供”且不可编辑。超长正文触发截断，摘要旁显示“内容已截断”。把库里的 `llm_max_input_chars` 改成非数字，设置页仍能打开并显示警告，保存一次后恢复。
-- **阶段 5（可选，需用户确认再做）**：FTS5 全文搜索快照正文（需确认 modernc 构建包含 FTS5）、每书签保留最近 N 个版本、Netscape 书签 HTML 导入导出。
+- **阶段 5：Netscape 书签 HTML 导入导出和快照正文全文搜索**
+  - 先实现导入导出的后端和接口测试，再接入前端。全文搜索用 FTS5，已确认 `modernc.org/sqlite v1.64.0` 支持 FTS5 和 trigram，能匹配中文子串。
+  - 每个书签只保留最近 N 个版本暂缓。
+  - 验证：单测覆盖文件夹转标签、重复 URL 合并、导出转义和往返、FTS 索引随插入和删除同步、FTS5 运算符和特殊字符不报错。用阶段 4 的程序建一个带快照的库，换新程序启动，`user_version` 变为 3 且 `backups/` 下有备份，能搜到旧快照独有的中文词，片段指向那个版本。用 curl 导入嵌套文件夹的文件，带 `Origin: http://evil` 时返回 403，导出响应是带日期文件名的附件。
 
 ## 明确不做
 

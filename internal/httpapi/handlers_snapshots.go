@@ -40,29 +40,40 @@ func hasBody(r *http.Request) bool {
 	return true
 }
 
+func (s *server) handleCookieScope(w http.ResponseWriter, r *http.Request) {
+	rawURL, _, err := store.NormalizeURL(r.URL.Query().Get("url"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	domain := snapshot.CookieScope(rawURL)
+	if domain == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "URL 不合法：主机或端口无效")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"domain": domain})
+}
+
 func (s *server) handleCapture(w http.ResponseWriter, r *http.Request) {
 	id, ok := resourceID(w, r)
 	if !ok {
 		return
 	}
-	var req struct {
-		Cookies []snapshot.Cookie `json:"cookies"`
-	}
-	// 300 个 4096 字节的名称和值在 JSON 中可能以 Unicode 转义传输。
-	if hasBody(r) && !decodeJSONLimit(w, r, &req, 8<<20) {
+	var req snapshot.LoginState
+	if hasBody(r) && !decodeJSONLimit(w, r, &req, 32<<20) {
 		return
 	}
-	if len(req.Cookies) > 0 {
+	if !req.IsEmpty() {
 		bookmark, err := s.store.GetBookmark(r.Context(), id)
 		if err != nil {
 			s.writeStoreError(w, r, err)
 			return
 		}
-		if err := snapshot.ValidateCookies(bookmark.URL, req.Cookies); err != nil {
+		if err := snapshot.ValidateLoginState(bookmark.URL, req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 			return
 		}
-		j, err := s.runner.EnqueueExtension(r.Context(), id, req.Cookies)
+		j, err := s.runner.EnqueueExtension(r.Context(), id, req)
 		switch {
 		case errors.Is(err, store.ErrCaptureRunning):
 			writeError(w, http.StatusConflict, "capture_running", "快照任务正在运行，请稍后再试")

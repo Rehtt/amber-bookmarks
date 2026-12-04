@@ -2,6 +2,7 @@ package snapshot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -206,7 +207,7 @@ func (b *Browser) checkDocument(d *mainDocument, since time.Time, navErr error) 
 	return d.response, nil
 }
 
-func (b *Browser) Capture(parent context.Context, rawURL string, cookies []Cookie) (_ *Capture, captureErr error) {
+func (b *Browser) Capture(parent context.Context, rawURL string, login *LoginState) (_ *Capture, captureErr error) {
 	defer func() {
 		if e, ok := errors.AsType[*cdproto.Error](captureErr); ok && e.Code == oversizedResponse {
 			captureErr = &Error{Msg: e.Message, Err: e}
@@ -242,23 +243,46 @@ func (b *Browser) Capture(parent context.Context, rawURL string, cookies []Cooki
 	}); err != nil {
 		return nil, err
 	}
-	if _, err = chromedp.Call(ctx, emulation.SetUserAgentOverride, emulation.SetUserAgentOverrideParams{UserAgent: b.userAgent, AcceptLanguage: "zh-CN,zh;q=0.9,en;q=0.8"}); err != nil {
-		return nil, err
+	userAgent := b.userAgent
+	if login != nil && login.UserAgent != "" {
+		userAgent = login.UserAgent
+	}
+	if _, err = chromedp.Call(ctx, emulation.SetUserAgentOverride, emulation.SetUserAgentOverrideParams{UserAgent: userAgent, AcceptLanguage: "zh-CN,zh;q=0.9,en;q=0.8"}); err != nil {
+		return nil, &Error{Msg: "无法设置抓取 User-Agent", Retryable: true}
 	}
 	if _, err = chromedp.Call(ctx, emulation.SetDeviceMetricsOverride, emulation.SetDeviceMetricsOverrideParams{Width: 1280, Height: 800, DeviceScaleFactor: 1}); err != nil {
 		return nil, err
 	}
-	if len(cookies) > 0 {
-		if err := setCaptureCookies(ctx, cookies); err != nil {
+	if login != nil && len(login.Cookies) > 0 {
+		if err := setCaptureCookies(ctx, login.Cookies); err != nil {
 			e, ok := errors.AsType[*cdproto.Error](err)
 			return nil, &Error{Msg: "无法写入抓取 Cookie", Retryable: !ok || e.Code != -32602}
 		}
 	}
+	var storageScript page.ScriptIdentifier
+	if login != nil && login.Storage != nil {
+		added, err := chromedp.Call(ctx, page.AddScriptToEvaluateOnNewDocument, page.AddScriptToEvaluateOnNewDocumentParams{
+			Source: pageStorageScript(login.Storage),
+		})
+		if err != nil {
+			return nil, &Error{Msg: "无法注入抓取页面存储", Retryable: true}
+		}
+		storageScript = added.Identifier
+	}
 	nav, stopNav := context.WithTimeout(ctx, 30*time.Second)
 	_, err = chromedp.Run(nav, chromedp.NavigateResponse(rawURL))
 	stopNav()
+	var removeErr error
+	if storageScript != "" {
+		_, removeErr = chromedp.Call(ctx, page.RemoveScriptToEvaluateOnNewDocument, page.RemoveScriptToEvaluateOnNewDocumentParams{
+			Identifier: storageScript,
+		})
+	}
 	if _, err = b.checkDocument(doc, start, err); err != nil {
 		return nil, err
+	}
+	if removeErr != nil {
+		return nil, &Error{Msg: "无法移除抓取页面存储脚本", Retryable: true}
 	}
 	select {
 	case <-doc.idle:
@@ -327,6 +351,27 @@ func (b *Browser) Capture(parent context.Context, rawURL string, cookies []Cooki
 	}
 	return &Capture{FinalURL: frame.URL + frame.URLFragment, HTTPStatus: int(response.Status), Title: state.Title, Description: state.Description,
 		OuterHTML: state.HTML, InnerText: state.Text, Screenshot: shot, Thumb: thumb, MHTML: mhtml, Duration: time.Since(start)}, nil
+}
+
+func pageStorageScript(storage *PageStorage) string {
+	var entries [2][][2]string
+	for i, items := range []map[string]string{storage.Local, storage.Session} {
+		entries[i] = make([][2]string, 0, len(items))
+		for key, value := range items {
+			entries[i] = append(entries[i], [2]string{key, value})
+		}
+	}
+	// 字符串和字符串数组始终可以编码为 JSON。
+	origin, _ := json.Marshal(storage.Origin)
+	data, _ := json.Marshal(entries)
+	return fmt.Sprintf(`(()=>{
+ if (location.origin !== %s) return;
+ try {
+   const [local, session] = %s;
+   for (const [key, value] of local) localStorage.setItem(key, value);
+   for (const [key, value] of session) sessionStorage.setItem(key, value);
+ } catch {}
+})()`, origin, data)
 }
 
 // setCaptureCookies 在任务的 target 上执行，写入该 target 所属的独立浏览器上下文。

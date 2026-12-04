@@ -98,6 +98,7 @@ func New(deps Deps, ui fs.FS) http.Handler {
 	mux.Handle("GET /api/bookmarks", authed(s.handleListBookmarks))
 	mux.Handle("POST /api/bookmarks", tokenOK(s.handleCreateBookmark))
 	mux.Handle("GET /api/bookmarks/lookup", tokenOK(s.handleLookupBookmark))
+	mux.Handle("GET /api/cookie-scope", tokenOK(s.handleCookieScope))
 	mux.Handle("GET /api/bookmarks/{id}", authed(s.handleGetBookmark))
 	mux.Handle("PATCH /api/bookmarks/{id}", authed(s.handleUpdateBookmark))
 	mux.Handle("DELETE /api/bookmarks/{id}", authed(s.handleDeleteBookmark))

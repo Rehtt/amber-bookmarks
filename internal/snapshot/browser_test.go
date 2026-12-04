@@ -67,6 +67,7 @@ func TestChromeCapture(t *testing.T) {
 }
 
 func exerciseBrowser(t *testing.T, path string) {
+	const loginUA = "Bookmark-Chrome-Test/1.0"
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		switch r.URL.Path {
@@ -82,10 +83,29 @@ func exerciseBrowser(t *testing.T, path string) {
 		case "/login-required":
 			host, hostErr := r.Cookie("host-session")
 			domain, domainErr := r.Cookie("domain-session")
-			if hostErr == nil && host.Value == "ok" && domainErr == nil && domain.Value == "ok" {
+			_, apiErr := r.Cookie("api-session")
+			if hostErr == nil && host.Value == "ok" && domainErr == nil && domain.Value == "ok" && apiErr == http.ErrNoCookie {
 				fmt.Fprint(w, "<article>LOGGED-IN-MARKER</article>")
 			} else {
 				fmt.Fprint(w, "<article>Please log in</article>")
+			}
+			if r.UserAgent() == loginUA {
+				fmt.Fprint(w, "<p>USER-AGENT-MARKER</p>")
+			}
+			fmt.Fprint(w, `<p id="local"></p><p id="session"></p><p id="api"></p><script>
+   document.getElementById('local').textContent = localStorage.getItem('__proto__') ?? '';
+   document.getElementById('session').textContent = sessionStorage.getItem('token') ?? '';
+   fetch('/api/login-state').then(response => response.text()).then(text => {
+     document.getElementById('api').textContent = text;
+   });
+   </script>`)
+		case "/api/login-state":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, hostErr := r.Cookie("host-session")
+			if api, err := r.Cookie("api-session"); err == nil && api.Value == "ok" && hostErr == http.ErrNoCookie {
+				fmt.Fprint(w, "API-COOKIE-MARKER")
+			} else {
+				fmt.Fprint(w, "API login required")
 			}
 		case "/long":
 			fmt.Fprint(w, `<main style="height:3300px">Long article</main><img id="lazy"><script>
@@ -160,21 +180,45 @@ func exerciseBrowser(t *testing.T, path string) {
 			}
 		})
 	}
-	t.Run("cookies", func(t *testing.T) {
-		cookies := []Cookie{
-			{Name: "host-session", Value: "ok", Domain: "localhost", Path: "/login-required", HostOnly: true, HTTPOnly: true, SameSite: "lax"},
-			{Name: "domain-session", Value: "ok", Domain: ".localhost", Path: "/"},
+	t.Run("login state", func(t *testing.T) {
+		const localMarker = `LOCAL-STORAGE-MARKER "</script>" 你`
+		const sessionMarker = "SESSION-STORAGE-MARKER"
+		login := &LoginState{
+			Cookies: []Cookie{
+				{Name: "host-session", Value: "ok", Domain: "localhost", Path: "/login-required", HostOnly: true, HTTPOnly: true, SameSite: "lax"},
+				{Name: "domain-session", Value: "ok", Domain: ".localhost", Path: "/"},
+				{Name: "api-session", Value: "ok", Domain: ".localhost", Path: "/api", HTTPOnly: true},
+			},
+			Storage: &PageStorage{
+				Origin:  allowed,
+				Local:   map[string]string{"__proto__": localMarker},
+				Session: map[string]string{"token": sessionMarker},
+			},
+			UserAgent: loginUA,
 		}
+		// 测试代理按系统 DNS 解析，使用 localhost 上的域 Cookie 和不同路径模拟兄弟子域名的独立 Cookie。
 		for _, tc := range []struct {
-			cookies    []Cookie
-			wantMarker bool
-		}{{cookies, true}, {nil, false}} {
-			c, err := b.Capture(t.Context(), allowed+"/login-required", tc.cookies)
+			name        string
+			login       *LoginState
+			wantMarkers bool
+		}{
+			{"with login", login, true},
+			{"next capture without login", nil, false},
+			{"storage for another port", &LoginState{Storage: &PageStorage{
+				Origin: "http://localhost", Local: login.Storage.Local, Session: login.Storage.Session,
+			}}, false},
+		} {
+			c, err := b.Capture(t.Context(), allowed+"/login-required", tc.login)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if c.HTTPStatus != 200 || strings.Contains(c.InnerText, "LOGGED-IN-MARKER") != tc.wantMarker {
-				t.Fatalf("status = %d, 登录标记预期为 %t", c.HTTPStatus, tc.wantMarker)
+			if c.HTTPStatus != 200 {
+				t.Fatalf("%s: status = %d", tc.name, c.HTTPStatus)
+			}
+			for _, marker := range []string{"LOGGED-IN-MARKER", "API-COOKIE-MARKER", localMarker, sessionMarker, "USER-AGENT-MARKER"} {
+				if got := strings.Contains(c.InnerText, marker); got != tc.wantMarkers {
+					t.Errorf("%s: marker %q present = %t, want %t, text = %q", tc.name, marker, got, tc.wantMarkers, c.InnerText)
+				}
 			}
 		}
 	})

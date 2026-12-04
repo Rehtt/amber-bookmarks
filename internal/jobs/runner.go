@@ -93,8 +93,8 @@ type Runner struct {
 	started bool
 	stopped bool
 
-	cookiesMu sync.Mutex
-	cookies   map[int64]captureCookies
+	loginMu     sync.Mutex
+	loginStates map[int64]captureLoginState
 
 	ctx    context.Context
 	cancel context.CancelCauseFunc
@@ -113,9 +113,9 @@ type runningJob struct {
 	cancel     context.CancelCauseFunc
 }
 
-type captureCookies struct {
+type captureLoginState struct {
 	bookmarkID int64
-	cookies    []snapshot.Cookie
+	state      snapshot.LoginState
 }
 
 // New 创建 Runner，不启动。
@@ -129,7 +129,7 @@ func New(o Options) *Runner {
 		summarizer:  o.Summarizer,
 		llmAPIKey:   o.LLMAPIKey,
 		running:     map[int64]*runningJob{},
-		cookies:     map[int64]captureCookies{},
+		loginStates: map[int64]captureLoginState{},
 	}
 	if r.clock == nil {
 		r.clock = realClock{}
@@ -206,15 +206,15 @@ func (r *Runner) Wake() {
 	}
 }
 
-// EnqueueExtension 发布任务和 Cookie。已经领取任务的 worker 会等到 Cookie 写入后再读取。
-func (r *Runner) EnqueueExtension(ctx context.Context, bookmarkID int64, cookies []snapshot.Cookie) (*store.Job, error) {
-	r.cookiesMu.Lock()
-	defer r.cookiesMu.Unlock()
+// EnqueueExtension 发布任务和登录状态。已经领取任务的 worker 会等到状态写入后再读取。
+func (r *Runner) EnqueueExtension(ctx context.Context, bookmarkID int64, state snapshot.LoginState) (*store.Job, error) {
+	r.loginMu.Lock()
+	defer r.loginMu.Unlock()
 	job, err := r.st.EnqueueExtension(ctx, bookmarkID)
 	if err != nil {
 		return nil, err
 	}
-	r.cookies[job.ID] = captureCookies{bookmarkID: bookmarkID, cookies: cookies}
+	r.loginStates[job.ID] = captureLoginState{bookmarkID: bookmarkID, state: state}
 	r.Wake()
 	return job, nil
 }
@@ -262,16 +262,16 @@ func (r *Runner) DeleteBookmark(ctx context.Context, id int64) error {
 			return context.Cause(ctx)
 		}
 	}
-	r.cookiesMu.Lock()
+	r.loginMu.Lock()
 	err := r.st.DeleteBookmark(ctx, id)
 	if err == nil {
-		for jobID, entry := range r.cookies {
+		for jobID, entry := range r.loginStates {
 			if entry.bookmarkID == id {
-				delete(r.cookies, jobID)
+				delete(r.loginStates, jobID)
 			}
 		}
 	}
-	r.cookiesMu.Unlock()
+	r.loginMu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -447,7 +447,7 @@ func (r *Runner) run(jobCtx context.Context, job *store.Job) {
 	case store.JobKindSummarize:
 		err = r.safeRunSummarize(jobCtx, job)
 	default:
-		defer r.cleanCaptureCookies(job.ID)
+		defer r.cleanCaptureLoginState(job.ID)
 		err = r.safeRunSnapshot(jobCtx, job)
 	}
 	if err == nil {

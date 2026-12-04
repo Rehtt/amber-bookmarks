@@ -13,21 +13,21 @@ import (
 
 // runSnapshot stages the capture, then commits the bookmark, version and job together.
 func (r *Runner) runSnapshot(ctx context.Context, job *store.Job) error {
-	var cookies []snapshot.Cookie
+	var login *snapshot.LoginState
 	if job.Trigger == store.TriggerExtension {
-		r.cookiesMu.Lock()
-		entry, ok := r.cookies[job.ID]
-		r.cookiesMu.Unlock()
+		r.loginMu.Lock()
+		entry, ok := r.loginStates[job.ID]
+		r.loginMu.Unlock()
 		if !ok || entry.bookmarkID != job.BookmarkID {
-			return &snapshot.Error{Msg: "登录状态（Cookie）已丢失，请在插件中重新抓取"}
+			return &snapshot.Error{Msg: "登录状态已丢失，请在插件中重新抓取"}
 		}
-		cookies = entry.cookies
 		// 书签 URL 可能在请求通过校验后被编辑。
-		if err := snapshot.ValidateCookies(job.CaptureURL, cookies); err != nil {
+		if err := snapshot.ValidateLoginState(job.CaptureURL, entry.state); err != nil {
 			return &snapshot.Error{Msg: err.Error()}
 		}
+		login = &entry.state
 	}
-	cap, err := r.capturer.Capture(ctx, job.CaptureURL, cookies)
+	cap, err := r.capturer.Capture(ctx, job.CaptureURL, login)
 	if err != nil {
 		return err
 	}
@@ -93,10 +93,10 @@ func (r *Runner) runSnapshot(ctx context.Context, job *store.Job) error {
 	return nil
 }
 
-func (r *Runner) cleanCaptureCookies(jobID int64) {
-	r.cookiesMu.Lock()
-	defer r.cookiesMu.Unlock()
-	entry, ok := r.cookies[jobID]
+func (r *Runner) cleanCaptureLoginState(jobID int64) {
+	r.loginMu.Lock()
+	defer r.loginMu.Unlock()
+	entry, ok := r.loginStates[jobID]
 	if !ok {
 		return
 	}
@@ -106,10 +106,10 @@ func (r *Runner) cleanCaptureCookies(jobID int64) {
 	job, err := r.st.GetJob(ctx, jobID)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		delete(r.cookies, jobID)
+		delete(r.loginStates, jobID)
 	case err != nil:
 		slog.Error("检查快照任务状态失败", "job", jobID, "error", err)
 	case job.BookmarkID != entry.bookmarkID || job.Status == store.JobDone || job.Status == store.JobFailed:
-		delete(r.cookies, jobID)
+		delete(r.loginStates, jobID)
 	}
 }

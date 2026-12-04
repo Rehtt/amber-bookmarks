@@ -28,23 +28,23 @@ func (c *testClock) Advance(d time.Duration) {
 
 // fakeCapturer 按脚本返回结果。block 非空时，Capture 会等它被关闭或 ctx 取消。
 type fakeCapturer struct {
-	mu      sync.Mutex
-	calls   int
-	urls    []string
-	cookies [][]snapshot.Cookie
-	results []func() (*snapshot.Capture, error) // 第 N 次调用用第 N 个，用完后重复最后一个
-	started chan struct{}
-	block   chan struct{}
+	mu          sync.Mutex
+	calls       int
+	urls        []string
+	loginStates []*snapshot.LoginState
+	results     []func() (*snapshot.Capture, error) // 第 N 次调用用第 N 个，用完后重复最后一个
+	started     chan struct{}
+	block       chan struct{}
 	// stubborn 非空时，Capture 只等它被关闭，不响应 ctx 取消，模拟卡在不可中断步骤上的任务。
 	stubborn chan struct{}
 }
 
-func (f *fakeCapturer) Capture(ctx context.Context, rawURL string, cookies []snapshot.Cookie) (*snapshot.Capture, error) {
+func (f *fakeCapturer) Capture(ctx context.Context, rawURL string, login *snapshot.LoginState) (*snapshot.Capture, error) {
 	f.mu.Lock()
 	i := f.calls
 	f.calls++
 	f.urls = append(f.urls, rawURL)
-	f.cookies = append(f.cookies, cookies)
+	f.loginStates = append(f.loginStates, login)
 	fn := f.results[min(i, len(f.results)-1)]
 	started, block, stubborn := f.started, f.block, f.stubborn
 	f.mu.Unlock()

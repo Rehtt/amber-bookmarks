@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -10,7 +11,7 @@ import (
 	"bookmark/internal/store"
 )
 
-func TestSnapshotCookiesSurviveURLChangeAndRetry(t *testing.T) {
+func TestSnapshotLoginStateSurvivesURLChangeAndRetry(t *testing.T) {
 	e := newEnv(t, page("stale"), fail(true, "retry"), func() (*snapshot.Capture, error) {
 		capture, err := page("authenticated")()
 		capture.HTTPStatus = 203
@@ -21,9 +22,13 @@ func TestSnapshotCookiesSurviveURLChangeAndRetry(t *testing.T) {
 	e.start()
 	b := e.bookmark("https://a.example/old")
 	expires := time.Now().Add(time.Hour).Unix()
-	cookies := []snapshot.Cookie{{Name: "session", Value: "value", Domain: "a.example", Path: "/", Secure: true,
-		HTTPOnly: true, HostOnly: true, SameSite: "strict", Expires: &expires}}
-	job, err := e.r.EnqueueExtension(t.Context(), b.ID, cookies)
+	login := snapshot.LoginState{
+		Cookies: []snapshot.Cookie{{Name: "session", Value: "value", Domain: "a.example", Path: "/", Secure: true,
+			HTTPOnly: true, HostOnly: true, SameSite: "strict", Expires: &expires}},
+		Storage:   &snapshot.PageStorage{Origin: "https://a.example", Session: map[string]string{"key": "value"}},
+		UserAgent: "Snapshot-Test",
+	}
+	job, err := e.r.EnqueueExtension(t.Context(), b.ID, login)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,13 +64,13 @@ func TestSnapshotCookiesSurviveURLChangeAndRetry(t *testing.T) {
 	if want := []string{b.URL, newURL, newURL}; !slices.Equal(e.cap.urls, want) {
 		t.Fatalf("抓取 URL = %v, 期望 %v", e.cap.urls, want)
 	}
-	for _, got := range e.cap.cookies {
-		if !slices.Equal(got, cookies) {
-			t.Fatal("抓取未收到原任务的 Cookie")
+	for _, got := range e.cap.loginStates {
+		if !reflect.DeepEqual(got, &login) {
+			t.Fatal("抓取未收到原任务的登录状态")
 		}
 	}
-	if len(e.r.cookies) != 0 {
-		t.Fatal("完成的任务仍保留 Cookie")
+	if len(e.r.loginStates) != 0 {
+		t.Fatal("完成的任务仍保留登录状态")
 	}
 	versions, err := e.st.ListSnapshots(t.Context(), b.ID)
 	if err != nil || len(versions) != 1 || versions[0].Trigger != store.TriggerExtension || versions[0].HTTPStatus != 203 {
@@ -73,7 +78,7 @@ func TestSnapshotCookiesSurviveURLChangeAndRetry(t *testing.T) {
 	}
 }
 
-func TestSnapshotCookiesLostOnRecovery(t *testing.T) {
+func TestSnapshotLoginStateLostOnRecovery(t *testing.T) {
 	for _, state := range []string{"queued in backoff", "running at last attempt"} {
 		t.Run(state, func(t *testing.T) {
 			e := newEnv(t, page("should not capture"))
@@ -102,9 +107,9 @@ func TestSnapshotCookiesLostOnRecovery(t *testing.T) {
 			}
 			e.start()
 			got := e.waitJob(job.ID, store.JobFailed)
-			const msg = "登录状态（Cookie）已丢失，请在插件中重新抓取"
+			const msg = "登录状态已丢失，请在插件中重新抓取"
 			if got.LastError == nil || *got.LastError != msg || e.cap.callCount() != 0 {
-				t.Fatalf("Cookie 丢失应直接失败: %+v", got)
+				t.Fatalf("登录状态丢失应直接失败: %+v", got)
 			}
 			retried, err := e.st.RetryJob(t.Context(), job.ID)
 			if err != nil || retried.Trigger != store.TriggerManual || retried.ID == job.ID {
@@ -114,11 +119,32 @@ func TestSnapshotCookiesLostOnRecovery(t *testing.T) {
 	}
 }
 
-func TestSnapshotCookiesClearedAfterFinalFailure(t *testing.T) {
+func TestSnapshotLoginStateValidatedAgainstCurrentURL(t *testing.T) {
+	e := newEnv(t, page("should not capture"))
+	b := e.bookmark("https://a.example/")
+	login := snapshot.LoginState{
+		Storage: &snapshot.PageStorage{Origin: "https://a.example", Local: map[string]string{"key": "value"}},
+	}
+	job, err := e.r.EnqueueExtension(t.Context(), b.ID, login)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newURL := "https://b.example/"
+	if _, err := e.st.UpdateBookmark(t.Context(), b.ID, store.BookmarkUpdate{URL: &newURL}); err != nil {
+		t.Fatal(err)
+	}
+	e.start()
+	got := e.waitJob(job.ID, store.JobFailed)
+	if got.LastError == nil || *got.LastError != "页面存储的 origin 与书签 URL 不匹配" || e.cap.callCount() != 0 {
+		t.Fatalf("编辑为跨站 URL 后应拒绝抓取: %+v", got)
+	}
+}
+
+func TestSnapshotLoginStateClearedAfterFinalFailure(t *testing.T) {
 	e := newEnv(t, fail(false, "failed"))
 	b := e.bookmark("https://a.example/")
 	e.start()
-	job, err := e.r.EnqueueExtension(t.Context(), b.ID, []snapshot.Cookie{{Name: "session", Domain: "a.example"}})
+	job, err := e.r.EnqueueExtension(t.Context(), b.ID, snapshot.LoginState{UserAgent: "Snapshot-Test"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,15 +154,15 @@ func TestSnapshotCookiesClearedAfterFinalFailure(t *testing.T) {
 	if err := e.r.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(e.r.cookies) != 0 {
-		t.Fatal("最终失败的任务仍保留 Cookie")
+	if len(e.r.loginStates) != 0 {
+		t.Fatal("最终失败的任务仍保留登录状态")
 	}
 }
 
-func TestSnapshotCookiesCleanupKeepsNewJob(t *testing.T) {
+func TestSnapshotLoginStateCleanupKeepsNewJob(t *testing.T) {
 	e := newEnv(t)
 	b := e.bookmark("https://a.example/")
-	old, err := e.r.EnqueueExtension(t.Context(), b.ID, []snapshot.Cookie{{Name: "old", Domain: "a.example"}})
+	old, err := e.r.EnqueueExtension(t.Context(), b.ID, snapshot.LoginState{UserAgent: "Old-UA"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,20 +172,20 @@ func TestSnapshotCookiesCleanupKeepsNewJob(t *testing.T) {
 	if err := e.st.FinishJob(t.Context(), old.ID, store.ResultUnchanged); err != nil {
 		t.Fatal(err)
 	}
-	cookies := []snapshot.Cookie{{Name: "new", Domain: "a.example"}}
-	fresh, err := e.r.EnqueueExtension(t.Context(), b.ID, cookies)
+	login := snapshot.LoginState{UserAgent: "New-UA"}
+	fresh, err := e.r.EnqueueExtension(t.Context(), b.ID, login)
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.r.cleanCaptureCookies(old.ID)
-	if _, ok := e.r.cookies[old.ID]; ok || !slices.Equal(e.r.cookies[fresh.ID].cookies, cookies) {
-		t.Fatal("旧任务的清理应保留新任务的 Cookie")
+	e.r.cleanCaptureLoginState(old.ID)
+	if _, ok := e.r.loginStates[old.ID]; ok || e.r.loginStates[fresh.ID].state.UserAgent != login.UserAgent {
+		t.Fatal("旧任务的清理应保留新任务的登录状态")
 	}
 
 	if err := e.r.DeleteBookmark(t.Context(), b.ID); err != nil {
 		t.Fatal(err)
 	}
-	if len(e.r.cookies) != 0 {
-		t.Fatal("书签删除后仍保留 Cookie")
+	if len(e.r.loginStates) != 0 {
+		t.Fatal("书签删除后仍保留登录状态")
 	}
 }

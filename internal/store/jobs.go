@@ -27,7 +27,7 @@ const (
 // ErrJobNotFailed 表示只有失败的任务才能重试。
 var ErrJobNotFailed = errors.New("store: 任务不是失败状态")
 
-// ErrCaptureRunning 表示附带 Cookie 的请求遇到了运行中的快照任务。
+// ErrCaptureRunning 表示附带登录状态的请求遇到了运行中的快照任务。
 var ErrCaptureRunning = errors.New("store: 快照任务正在运行")
 
 // DefaultMaxAttempts 是 1 次执行加 3 次重试。
@@ -264,7 +264,7 @@ func (s *Store) RequeueJob(ctx context.Context, id int64) error {
 
 // RecoverRunningJobs 在启动时处理上次退出时遗留的 running 任务：
 // 已用完次数的标为 failed，这样每次都把进程拖垮（例如 OOM）的页面不会被无限次恢复；其余放回队列。
-// 插件快照任务立即交给 worker 检查内存里的 Cookie，包括尚未到期的排队任务。
+// 插件快照任务立即交给 worker 检查内存里的登录状态，包括尚未到期的排队任务。
 func (s *Store) RecoverRunningJobs(ctx context.Context) (requeued, failed int64, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

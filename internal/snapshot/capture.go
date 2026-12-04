@@ -9,7 +9,7 @@ import (
 
 // Capturer 用浏览器抓取一个页面。真实实现见 browser.go，测试里换成假实现。
 type Capturer interface {
-	Capture(ctx context.Context, rawURL string, cookies []Cookie) (*Capture, error)
+	Capture(ctx context.Context, rawURL string, login *LoginState) (*Capture, error)
 }
 
 // Capture 是抓取的原始结果，还没有清洗和落盘。

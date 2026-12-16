@@ -12,6 +12,7 @@ import (
 )
 
 type settingsJSON struct {
+	BrowserAutoDownload     bool  `json:"browser_auto_download"`
 	SnapshotIntervalMinutes int64 `json:"snapshot_interval_minutes"` // 0 表示关闭自动更新
 	MinIntervalMinutes      int64 `json:"min_interval_minutes"`
 	MaxIntervalMinutes      int64 `json:"max_interval_minutes"`
@@ -60,7 +61,12 @@ func (s *server) settings(r *http.Request) (settingsJSON, error) {
 	if err != nil {
 		return settingsJSON{}, err
 	}
+	auto, err := s.store.BrowserAutoDownload(r.Context())
+	if err != nil {
+		return settingsJSON{}, err
+	}
 	return settingsJSON{
+		BrowserAutoDownload:     auto,
 		SnapshotIntervalMinutes: v,
 		MinIntervalMinutes:      s.minIntervalMinutes,
 		MaxIntervalMinutes:      maxIntervalMinutes,
@@ -99,6 +105,7 @@ func (s *server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 // 所有字段先校验后写入：任何一个不合法都不会保存其他字段。
 func (s *server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		BrowserAutoDownload     *bool   `json:"browser_auto_download"`
 		SnapshotIntervalMinutes *int64  `json:"snapshot_interval_minutes"`
 		ProxyURL                *string `json:"proxy_url"`
 		AutoSummarize           *bool   `json:"auto_summarize"`
@@ -116,7 +123,11 @@ func (s *server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		AutoSummarize: req.AutoSummarize, BaseURL: req.LLMBaseURL, Model: req.LLMModel, APIKey: req.LLMAPIKey,
 		MaxInputChars: req.LLMMaxInputChars, Language: req.SummaryLanguage, Prompt: req.SummaryPrompt,
 	}
-	if req.SnapshotIntervalMinutes == nil && req.ProxyURL == nil && llmUpdate.Empty() {
+	if req.BrowserAutoDownload != nil && s.browser != nil && s.browser.Explicit() {
+		writeError(w, http.StatusConflict, "browser_explicit", "浏览器由 --chrome-path 管理")
+		return
+	}
+	if req.BrowserAutoDownload == nil && req.SnapshotIntervalMinutes == nil && req.ProxyURL == nil && llmUpdate.Empty() {
 		writeError(w, http.StatusBadRequest, "invalid_request", "没有要修改的字段")
 		return
 	}
@@ -134,7 +145,7 @@ func (s *server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		s.proxyMu.Lock()
 		defer s.proxyMu.Unlock()
 	}
-	upstream, err := s.store.SetSettings(r.Context(), req.SnapshotIntervalMinutes, llmUpdate, req.ProxyURL)
+	upstream, err := s.store.SetSettings(r.Context(), req.SnapshotIntervalMinutes, llmUpdate, req.ProxyURL, req.BrowserAutoDownload)
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return
@@ -199,4 +210,20 @@ func (s *server) handleTestLLM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "model": cfg.Model, "latency_ms": latency.Milliseconds()})
+}
+
+func (s *server) handleBrowser(w http.ResponseWriter, r *http.Request) {
+	if s.browser == nil {
+		writeError(w, 503, "browser_unavailable", "浏览器管理不可用")
+		return
+	}
+	if r.Method == http.MethodPost {
+		if err := s.browser.Download(); err != nil {
+			writeError(w, 409, "browser_download", err.Error())
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.browser.Status(r.Context()))
 }

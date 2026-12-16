@@ -132,6 +132,7 @@ export interface Settings {
   /** 库里保存的间隔已损坏，上面的值是默认值；保存一次即可覆盖，在此之前自动更新暂停 */
   invalid_stored_value?: boolean
 
+  browser_auto_download: boolean
   proxy_url: string
 
   auto_summarize: boolean
@@ -157,6 +158,7 @@ export interface Settings {
 /** PUT /api/settings 的请求体：只包含要修改的字段。llm_api_key 为空字符串表示清除。 */
 export interface SettingsPatch {
   snapshot_interval_minutes?: number
+  browser_auto_download?: boolean
   proxy_url?: string
   auto_summarize?: boolean
   llm_base_url?: string

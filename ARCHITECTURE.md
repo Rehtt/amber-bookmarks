@@ -214,6 +214,12 @@ CREATE UNIQUE INDEX uq_jobs_active ON jobs(kind, bookmark_id, IFNULL(snapshot_id
 6. 启动时扫描 `data/snapshots/`，清理残留的 `.tmp` 目录和数据库里没有记录的目录。
 7. 抓取成功（包括内容未变化）时清空 `bookmarks.last_error`。重试期间不写 `last_error`，只在最终失败时写入。
 
+### 浏览器内核管理
+
+`internal/snapshot` 统一解析抓取和设置页使用的浏览器。显式路径无效时直接报错。未指定时优先读取 `<data-dir>/browser/<platform>/current` 指向的版本目录，再查 PATH。SQLite settings 键 `browser_auto_download` 默认 false。开启后只在缺少浏览器的服务器抓取前触发，网络错误沿用快照退避。下载独立限时 10 分钟，随后才开始 90 秒抓取计时。
+
+手动与自动下载共享一个后台操作，进度只存内存。使用已保存的代理或环境变量代理读取 Google Chrome for Testing 稳定版清单，仅接受与版本和平台完全匹配的官方 HTTPS 存储地址，拒绝重定向。平台为 linux64、linux-arm64、mac-x64、mac-arm64 和 win64。下载限制 512 MiB，核对 Content-Length 和 X-Goog-Hash，校验 ZIP 条目路径、类型和 CRC，最多 1 万项、解压总量 1 GiB。在同文件系统的临时目录使用抓取进程的沙箱、代理和 CDP 管道验证启动。切换时独占抓取读写锁，等待旧抓取结束，原子替换 current 后关闭旧进程并清理旧版本。启动时清理残留临时目录。无后台更新。
+
 ### 浏览器复用与并发
 
 - chromedp 通过带大小限制的调试管道连接一个按需启动的 Chromium 进程，空闲 10 分钟后关闭，下次再启动。
@@ -413,7 +419,9 @@ LIMIT 20
 | POST | /api/tokens | `{name}`，返回 201 `{id,name,created_at,last_used_at:null,token}`，`token` 只在这里出现 |
 | DELETE | /api/tokens/{id} | 吊销，返回 204，不存在 404 |
 | POST | /api/jobs/{id}/retry | 重试失败任务，返回 202 和新任务。该书签已有活跃任务时返回它，失败任务本身不改。任务不存在返回 404，任务不是 `failed` 返回 409 和 `job_not_failed` |
-| GET | /api/settings | 运行时设置：`{snapshot_interval_minutes, min_interval_minutes, max_interval_minutes}`，库里的值损坏时另带 `invalid_stored_value: true`（此时第一项是默认值）。后两项是间隔的合法范围，前端据此校验，不写死。`proxy_url` 为脱敏后的出站代理地址，密码显示为 `xxxxx`，未设置时为空字符串。库里的摘要设置（`auto_summarize`、`llm_max_input_chars`）损坏时 GET 照常返回 200，值用默认，另带 `invalid_llm_settings`（损坏的键名），保存对应字段即可覆盖；损坏期间自动摘要暂停，手动生成返回 409 `llm_settings_invalid`。另带 `auto_summarize`、`llm_base_url`、`llm_model`、`llm_max_input_chars`、`summary_language`、`summary_prompt`、`default_summary_prompt`、`llm_configured`、`has_api_key`、`api_key_last4`（key 太短时不返回）、`api_key_from_env`，以及最大输入字符数的合法范围。完整 key 永远不返回 |
+| GET | /api/settings/browser | 仅管理员会话。本地检测 source、path、version、detection_error，返回 downloading、downloaded、total（字节）、error、latest。下载期间前端每两秒查询 |
+| POST | /api/settings/browser/download | 仅管理员会话。异步下载或检查更新，重复请求共享操作，返回 202。指定路径时返回 409 |
+| GET | /api/settings | 返回 browser_auto_download，支持 PUT 部分更新，指定路径时禁止修改。 运行时设置：`{snapshot_interval_minutes, min_interval_minutes, max_interval_minutes}`，库里的值损坏时另带 `invalid_stored_value: true`（此时第一项是默认值）。后两项是间隔的合法范围，前端据此校验，不写死。`proxy_url` 为脱敏后的出站代理地址，密码显示为 `xxxxx`，未设置时为空字符串。库里的摘要设置（`auto_summarize`、`llm_max_input_chars`）损坏时 GET 照常返回 200，值用默认，另带 `invalid_llm_settings`（损坏的键名），保存对应字段即可覆盖；损坏期间自动摘要暂停，手动生成返回 409 `llm_settings_invalid`。另带 `auto_summarize`、`llm_base_url`、`llm_model`、`llm_max_input_chars`、`summary_language`、`summary_prompt`、`default_summary_prompt`、`llm_configured`、`has_api_key`、`api_key_last4`（key 太短时不返回）、`api_key_from_env`，以及最大输入字符数的合法范围。完整 key 永远不返回 |
 | PUT | /api/settings | 部分更新，出现的字段才修改，一个都没有返回 400。所有字段先校验后在同一个事务里写入，成功时返回更新后的设置。`snapshot_interval_minutes` 取 0 或范围内的分钟数，不接受 `null`。`proxy_url` 支持 `http`、`https`、`socks5` 和 `socks5h`，可带 `user:pass@`，必须有主机和显式端口，仅允许空路径或 `/`，不接受查询参数或片段。空字符串清除，密码为 `xxxxx` 且用户名与已保存的一致时沿用原密码，校验失败返回 400，保存后立即生效。`llm_api_key` 非空为设置，空字符串为清除；环境变量提供了 key 时再传它返回 400 `api_key_from_env` |
 | POST | /api/settings/llm/test | 测试 LLM 连接。body 可选 `{llm_base_url, llm_model, llm_api_key}`，用来测试尚未保存的表单值，缺省取已保存值。始终返回 200：`{ok:true, model, latency_ms}` 或 `{ok:false, message}`（包括 base URL 不合法），message 不含 key；只有请求体本身不合法（JSON 错误、未知字段）返回 400。表单没填 key 时用已保存的 key（或环境变量的 key）测试，所以填了新地址但没保存时，已保存的 key 会发到新地址；系统只有一个管理员，他本来就能改 base URL，所以不算越权 |
 | GET | /archive/{sid}/page.html, screenshot.jpg, thumb.jpg, page.mhtml | 存档文件，需要登录，带第 6 节的响应头 |
@@ -464,7 +472,7 @@ LIMIT 20
   - `/bookmarks/:id/snapshots/:sid`：查看器。分"页面存档（sandbox iframe）/ 截图 / 正文 / 摘要"四个标签页，可切换上一版或下一版、打开原网址、下载 MHTML。
   - `/tags`：重命名、删除标签。
   - `/jobs`：任务列表，显示任务类型（快照/摘要），按状态筛选，失败的可以重试，有活跃任务时轮询刷新。
-  - `/settings`：快照默认间隔、网络代理、自动摘要开关、LLM 配置和测试、书签导入导出、插件令牌、修改密码。新建令牌后在页面上显示一次明文并提供复制按钮，离开或刷新后不再显示。导出通过同源下载链接，导入成功后使书签和标签查询失效，选择立即抓取时也使任务查询失效。
+  - `/settings`：快照默认间隔、浏览器内核、网络代理、自动摘要开关、LLM 配置和测试、书签导入导出、插件令牌、修改密码。新建令牌后在页面上显示一次明文并提供复制按钮，离开或刷新后不再显示。导出通过同源下载链接，导入成功后使书签和标签查询失效，选择立即抓取时也使任务查询失效。
 - **主要组件**：`Layout`、`BookmarkCard`、`BookmarkForm`、`TagInput`（基于 `/api/tags` 自动补全）、`SnapshotTimeline`、`ArchiveFrame`（固定 sandbox 属性）、`SummaryPanel`、`JobStatusBadge`、`Pagination`。
 
 ## 11. 配置
@@ -477,7 +485,7 @@ LIMIT 20
 |---|---|---|
 | `--listen` | `AMBER_LISTEN` | `127.0.0.1:8080` |
 | `--data-dir` | `AMBER_DATA_DIR` | `./data`（目录权限 0700，数据库 0600） |
-| `--chrome-path` | | 空，依次在 PATH 寻找独立 Headless Shell、系统 Chromium 或 Chrome；显式路径优先 |
+| `--chrome-path` | | 空，优先使用 Amber 下载的版本，再依次在 PATH 寻找独立 Headless Shell、系统 Chromium 或 Chrome；显式路径优先 |
 | `--snapshot-concurrency` | | 2 |
 | `--dev` | | 关。开发模式：自动更新间隔下限放宽到 1 分钟，调度每 10 秒检查一次，启动时打印警告。`make dev-api` 默认带上，不要用于生产 |
 | `--allow-private-network` / `--allowed-hosts` | `AMBER_ALLOW_PRIVATE_NETWORK` / `AMBER_ALLOWED_HOSTS` | 拦截私有地址 |

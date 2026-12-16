@@ -17,9 +17,15 @@ const (
 	keyAdminUsername     = "admin_username"
 	keyAdminPasswordHash = "admin_password_hash"
 
-	keySnapshotInterval = "snapshot_interval_minutes"
-	keyProxyURL         = "proxy_url"
+	keySnapshotInterval    = "snapshot_interval_minutes"
+	keyBrowserAutoDownload = "browser_auto_download"
+	keyProxyURL            = "proxy_url"
 )
+
+func (s *Store) BrowserAutoDownload(ctx context.Context) (bool, error) {
+	v, _, err := s.GetSetting(ctx, keyBrowserAutoDownload)
+	return v == "true", err
+}
 
 // DefaultSnapshotIntervalMinutes 是全局默认快照间隔：7 天。
 const DefaultSnapshotIntervalMinutes int64 = 10080

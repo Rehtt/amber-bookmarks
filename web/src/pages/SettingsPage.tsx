@@ -1,4 +1,4 @@
-import { useMutation } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import { useRef, useState } from 'react'
 import { api } from '../api/client'
 import {
@@ -24,6 +24,7 @@ export default function SettingsPage() {
       <h1 className="text-2xl font-semibold">设置</h1>
       <ErrorNotice error={settings.error} />
       {settings.data && <IntervalForm settings={settings.data} />}
+      {settings.data && <BrowserSettings settings={settings.data} />}
       {settings.data && <ProxySettingsForm settings={settings.data} />}
       {settings.data && <LLMSettingsForm settings={settings.data} />}
       <BookmarkTransferForm />
@@ -91,6 +92,90 @@ function IntervalForm({ settings }: { settings: Settings }) {
   )
 }
 
+interface BrowserStatus {
+  source: 'missing' | 'explicit' | 'system' | 'managed'
+  version: string
+  path: string
+  detection_error?: string
+  downloading: boolean
+  downloaded: number
+  total: number
+  error?: string
+  latest: boolean
+}
+
+const browserSources = {
+  missing: '未找到浏览器内核',
+  explicit: '指定路径',
+  system: '系统浏览器',
+  managed: 'Amber 下载',
+}
+
+function BrowserSettings({ settings }: { settings: Settings }) {
+  const update = useUpdateSettings()
+  const browser = useQuery({
+    queryKey: ['browser'],
+    queryFn: () => api<BrowserStatus>('GET', '/api/settings/browser'),
+    refetchInterval: (query) => query.state.data?.downloading ? 2000 : false,
+    refetchOnMount: 'always',
+  })
+  const download = useMutation({
+    mutationFn: () => api<void>('POST', '/api/settings/browser/download'),
+    onSuccess: () => browser.refetch(),
+  })
+  const status = browser.data
+  const explicit = status?.source === 'explicit'
+  const busy = status?.downloading || download.isPending
+  const action = status?.source === 'managed' ? '检查并更新' : '下载内核'
+
+  return (
+    <section className={card}>
+      <h2 className="mb-2 text-base font-semibold">浏览器内核</h2>
+      <div className="space-y-3 text-sm">
+        {browser.isPending && <p>正在检测…</p>}
+        {status && (
+          <div className="space-y-1">
+            <p>{browserSources[status.source]} {status.version}</p>
+            {status.path && <p className="break-all font-mono text-xs text-slate-500">{status.path}</p>}
+            {status.detection_error && <p role="alert" className="text-red-700">{status.detection_error}</p>}
+            {explicit && <p className="text-slate-500">由启动参数 --chrome-path 管理，下载和更新已禁用。</p>}
+            {status.downloading && (
+              <div role="status">
+                <progress className="w-full accent-amber-600" aria-label="内核下载进度"
+                  value={status.total ? status.downloaded : undefined} max={status.total || 1} />
+                <p>
+                  {status.total > 0 && status.downloaded === status.total ? '正在验证和安装' : '正在下载'}
+                  {' · '}{(status.downloaded / 1048576).toFixed(1)} MiB
+                  {status.total > 0 && ' / ' + (status.total / 1048576).toFixed(1) + ' MiB'}
+                </p>
+              </div>
+            )}
+            {status.latest && !busy && <p role="status" className="text-green-700">已是最新版本</p>}
+            {status.error && !busy && <p role="alert" className="break-all text-red-700">{status.error}</p>}
+          </div>
+        )}
+        <ErrorNotice error={browser.error || download.error || update.error} />
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={!explicit && settings.browser_auto_download}
+            disabled={!status || explicit || update.isPending}
+            onChange={(event) => update.mutate({ browser_auto_download: event.target.checked })} />
+          缺少浏览器内核时自动下载
+        </label>
+        <div className="flex gap-2">
+          {status && !explicit && (
+            <button className={btnPrimary} disabled={busy} onClick={() => download.mutate()}>
+              {busy ? '处理中…' : status.error || download.error ? '重试' : action}
+            </button>
+          )}
+          <button className={btnSecondary} disabled={browser.isFetching} onClick={() => void browser.refetch()}>
+            重新检测
+          </button>
+        </div>
+      </div>
+    </section>
+  )
+}
+
 function ProxySettingsForm({ settings }: { settings: Settings }) {
   const [proxyURL, setProxyURL] = useState(settings.proxy_url)
   const update = useUpdateSettings()
@@ -100,7 +185,7 @@ function ProxySettingsForm({ settings }: { settings: Settings }) {
     <section className={card}>
       <h2 className="mb-1 text-base font-semibold">网络代理</h2>
       <p id="proxy-url-hint" className="mb-4 text-sm text-slate-500">
-        快照抓取和 LLM 请求使用此代理，支持 http、https、socks5 和 socks5h。留空时抓取直连，LLM 沿用环境变量中的代理设置（未配置则直连）。
+        快照抓取、内核下载和 LLM 请求使用此代理，支持 http、https、socks5 和 socks5h。留空时抓取直连，内核下载和 LLM 沿用环境变量中的代理设置（未配置则直连）。
       </p>
       <form
         className="space-y-4"

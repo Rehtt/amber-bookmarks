@@ -92,7 +92,7 @@ func newEnvWithCapturer(t *testing.T, extra Deps, capturer snapshot.Capturer) *t
 		runnerOptions.Summarizer = extra.LLM
 	}
 	runner := jobs.New(runnerOptions)
-	srv := httptest.NewServer(New(Deps{Store: st, Auth: a, Files: files, Runner: runner, MinIntervalMinutes: extra.MinIntervalMinutes,
+	srv := httptest.NewServer(New(Deps{Browser: extra.Browser, Store: st, Auth: a, Files: files, Runner: runner, MinIntervalMinutes: extra.MinIntervalMinutes,
 		LLM: extra.LLM, LLMAPIKey: extra.LLMAPIKey, ApplyProxy: extra.ApplyProxy}, ui))
 	t.Cleanup(srv.Close)
 	return &testEnv{t: t, srv: srv, auth: a, store: st, runner: runner, clock: clk, files: files, filesDir: filesDir}
@@ -1158,4 +1158,33 @@ func TestJobsAPITruncated(t *testing.T) {
 			t.Errorf("%q: items=%d truncated=%v，期望 %d %v", tc.query, items, truncated, tc.items, tc.truncated)
 		}
 	}
+}
+
+func TestBrowserSettings(t *testing.T) {
+	e := newEnv(t)
+	c := e.loggedIn()
+	var settings settingsJSON
+	c.get("/api/settings").json(&settings)
+	if settings.BrowserAutoDownload {
+		t.Fatal("automatic download must default to off")
+	}
+	mustStatus(t, putSettings(t, c, map[string]any{"browser_auto_download": true}), 200)
+	mustStatus(t, putSettings(t, c, map[string]any{"llm_model": "test"}), 200)
+	c.get("/api/settings").json(&settings)
+	if !settings.BrowserAutoDownload {
+		t.Fatal("unrelated update reset auto download")
+	}
+	b := snapshot.NewBrowser(filepath.Join(t.TempDir(), "missing"), "", nil, nil)
+	fixed := newEnvWith(t, Deps{Browser: b})
+	for _, route := range []struct{ method, path string }{{"GET", "/api/settings/browser"}, {"POST", "/api/settings/browser/download"}} {
+		mustStatus(t, fixed.newClient().do(route.method, route.path, nil, nil), 401)
+	}
+	admin := fixed.loggedIn()
+	var status snapshot.BrowserStatus
+	admin.get("/api/settings/browser").json(&status)
+	if status.Source != "explicit" || status.DetectionError == "" {
+		t.Fatal(status)
+	}
+	mustStatus(t, admin.postJSON("/api/settings/browser/download", nil), 409)
+	mustStatus(t, putSettings(t, admin, map[string]any{"browser_auto_download": true}), 409)
 }

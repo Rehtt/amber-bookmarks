@@ -36,7 +36,7 @@ Amber 是一个自托管的书签管理与网页存档应用。收藏一个链�
 
 按系统和架构下载压缩包，解压后运行 `./amber`（Windows 上运行 `.\amber.exe`）。[GitHub Releases](https://github.com/Rehtt/amber-bookmarks/releases)
 
-抓取网页仍需要在本机安装系统 Chromium 或 Chromium Headless Shell。将其加入 PATH，或用 `--chrome-path` 指定可执行文件路径。
+服务器抓取可以使用系统 Chromium，也可以在[设置页下载浏览器内核](#浏览器内核)。
 
 ### 容器
 
@@ -68,8 +68,6 @@ make build          # 产物为 bin/amber
 bin/amber --listen 127.0.0.1:8080 --data-dir ./data
 ```
 
-抓取网页需要 Chromium：在 PATH 中安装系统 Chromium 或 [chrome-headless-shell](https://developer.chrome.com/blog/chrome-headless-shell)，或者用 `--chrome-path` 指定路径。
-
 ### 首次设置
 
 1. 启动后，服务会在日志里打印一次性 setup token。
@@ -77,6 +75,14 @@ bin/amber --listen 127.0.0.1:8080 --data-dir ./data
 3. 在设置页按需配置出站代理、LLM 摘要，以及浏览器插件令牌。
 
 忘记密码时运行 `amber passwd --data-dir DIR` 重置，同时会让所有会话失效、吊销所有插件令牌。
+
+## 浏览器内核
+
+在“设置 → 浏览器内核”查看服务器使用的浏览器。默认只在本地查找。可手动下载 Google 官方 [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) 的 Chrome Headless Shell 稳定版，或开启“缺少浏览器内核时自动下载”，让首次缺少浏览器的服务器抓取下载后继续。下载使用设置页的网络代理，留空时沿用环境变量代理。
+
+Amber 优先使用 `<data-dir>/browser/` 下已下载的版本，其次查找 PATH 中的 Headless Shell、Chromium 或 Chrome。使用 `--chrome-path` 时只用指定路径，网页下载和更新功能禁用。Docker 镜像已预装浏览器。
+
+已下载的版本不会自动更新。点击“检查并更新”可安装最新稳定版。更新等待进行中的抓取结束，失败时保留原版本。Linux 需要支持 Chromium 沙箱，请以非 root 用户运行，并安装发行版所需的动态库（如 NSS、ATK、X11、ALSA）和字体。
 
 ## 配置
 

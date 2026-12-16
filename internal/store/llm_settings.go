@@ -119,15 +119,18 @@ func (s *Store) LLMSettings(ctx context.Context) (LLMSettings, error) {
 // SetLLMSettings 校验并保存部分更新，全部字段在一个事务里写入，任何一个不合法就一个都不写。
 // 校验失败返回 *ValidationError。
 func (s *Store) SetLLMSettings(ctx context.Context, u LLMSettingsUpdate) error {
-	_, err := s.SetSettings(ctx, nil, u, nil)
+	_, err := s.SetSettings(ctx, nil, u, nil, nil)
 	return err
 }
 
-// SetSettings 在一个事务里保存全局快照间隔、LLM 设置和出站代理的部分更新。
+// SetSettings 在一个事务里保存全局快照间隔、LLM 设置、出站代理和内核自动下载的部分更新。
 // 间隔的取值范围由调用方校验，其余字段在这里校验。成功时返回本次更新保存的代理，清除或未修改代理时为 nil。
-func (s *Store) SetSettings(ctx context.Context, interval *int64, u LLMSettingsUpdate, proxyURL *string) (*url.URL, error) {
+func (s *Store) SetSettings(ctx context.Context, interval *int64, u LLMSettingsUpdate, proxyURL *string, browserAutoDownload *bool) (*url.URL, error) {
 	type kv struct{ key, value string }
 	var writes []kv
+	if browserAutoDownload != nil {
+		writes = append(writes, kv{keyBrowserAutoDownload, strconv.FormatBool(*browserAutoDownload)})
+	}
 
 	if interval != nil {
 		writes = append(writes, kv{keySnapshotInterval, strconv.FormatInt(*interval, 10)})

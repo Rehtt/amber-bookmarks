@@ -39,19 +39,26 @@ func browserPath(explicit string) (string, error) {
 // Browser shares a process, while each Capture owns an isolated browser context.
 type Browser struct {
 	path, userAgent       string
+	defaultUA             bool
 	mainLimit, mhtmlLimit int
 	policy                *netguard.Policy
 	proxy                 *netguard.Proxy
 
-	mu     sync.Mutex
-	root   context.Context
-	stop   context.CancelFunc
-	active int
-	idle   *time.Timer
+	kernels kernelManager
+	usage   sync.RWMutex
+	mu      sync.Mutex
+	root    context.Context
+	stop    context.CancelFunc
+	active  int
+	idle    *time.Timer
 }
 
 func NewBrowser(path, userAgent string, policy *netguard.Policy, proxy *netguard.Proxy) *Browser {
-	return &Browser{mainLimit: maxMainPartBytes, mhtmlLimit: maxMHTMLBytes, path: path, userAgent: userAgent, policy: policy, proxy: proxy}
+	return &Browser{
+		mainLimit: maxMainPartBytes, mhtmlLimit: maxMHTMLBytes,
+		path: path, userAgent: userAgent, defaultUA: userAgent == "",
+		policy: policy, proxy: proxy,
+	}
 }
 
 func (b *Browser) acquire(ctx context.Context) (context.Context, error) {
@@ -64,7 +71,7 @@ func (b *Browser) acquire(ctx context.Context) (context.Context, error) {
 		b.closeLocked()
 	}
 	if b.root == nil {
-		path, err := browserPath(b.path)
+		path, _, err := b.resolve()
 		if err != nil {
 			return nil, &Error{Msg: "找不到抓取浏览器，请安装 Headless Shell 或 Chromium，或检查 --chrome-path", Err: err}
 		}
@@ -88,7 +95,7 @@ func (b *Browser) acquire(ctx context.Context) (context.Context, error) {
 			}
 			return nil, &Error{Retryable: true, Msg: "无法启动抓取浏览器", Err: err}
 		}
-		if b.userAgent == "" {
+		if b.defaultUA {
 			b.userAgent = strings.ReplaceAll(version.UserAgent, "HeadlessChrome/", "Chrome/")
 		}
 		b.root, b.stop = root, stop
@@ -131,6 +138,7 @@ func (b *Browser) closeLocked() {
 }
 
 func (b *Browser) Close() {
+	b.kernels.shutdown()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.closeLocked()
@@ -213,6 +221,11 @@ func (b *Browser) Capture(parent context.Context, rawURL string, login *LoginSta
 			captureErr = &Error{Msg: e.Message, Err: e}
 		}
 	}()
+	if err := b.ensureBrowser(parent); err != nil {
+		return nil, err
+	}
+	b.usage.RLock()
+	defer b.usage.RUnlock()
 	start := time.Now()
 	deadline, cancel := context.WithTimeout(parent, 90*time.Second)
 	defer cancel()
@@ -243,7 +256,9 @@ func (b *Browser) Capture(parent context.Context, rawURL string, login *LoginSta
 	}); err != nil {
 		return nil, err
 	}
+	b.mu.Lock()
 	userAgent := b.userAgent
+	b.mu.Unlock()
 	if login != nil && login.UserAgent != "" {
 		userAgent = login.UserAgent
 	}

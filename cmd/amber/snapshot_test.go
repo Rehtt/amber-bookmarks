@@ -129,9 +129,18 @@ func TestSnapshotWorkflow(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// 页面刷新节点后，CDP 可能在定位和操作之间丢失节点引用。
+	staleNode := func(err error) bool {
+		return err != nil && strings.Contains(err.Error(), "node with given id")
+	}
 	click := func(label string) {
 		t.Helper()
-		run(chromedp.Click(`//button[normalize-space(.)='` + label + `']`))
+		action := chromedp.Click(`//button[normalize-space(.)='` + label + `']`)
+		if err := chromedp.Do(tab, action); staleNode(err) {
+			run(action)
+		} else if err != nil {
+			t.Fatal(err)
+		}
 	}
 	check := func(expr string) {
 		t.Helper()
@@ -142,6 +151,10 @@ func TestSnapshotWorkflow(t *testing.T) {
 	}
 	site := "http://" + addr
 	run(chromedp.Navigate(site+"/login"), chromedp.SendKeys("#username", "reader"), chromedp.SendKeys("#password", "snapshot-test-password"), chromedp.Click("button[type=submit]"))
+	check(`document.body.innerText.includes("新建书签")`)
+	run(chromedp.Navigate(site + "/settings"))
+	check(`document.body.innerText.includes("--chrome-path") && Array.from(document.querySelectorAll('label')).some(label=>label.textContent.includes("缺少浏览器内核时自动下载") && label.querySelector('input:disabled'))`)
+	run(chromedp.Navigate(site + "/"))
 	create := func(path string) {
 		t.Helper()
 		click("新建书签")
@@ -171,7 +184,7 @@ func TestSnapshotWorkflow(t *testing.T) {
 	run(chromedp.SendKeys("#bm-tags", "Edited"), chromedp.Focus("#bm-title"))
 	check(`!!document.querySelector('button[aria-label="移除标签 Edited"]')`)
 	click("保存修改")
-	check(`JSON.stringify(window.patches[1])==='{"tags":["Edited"]}'`)
+	check(`JSON.stringify(window.patches[1])==='{"tags":["Edited"]}' && Array.from(document.querySelectorAll('[role=status]')).some(el=>el.textContent==='已保存')`)
 	click("立即快照")
 	check(`document.body.innerText.includes('内容未变化') && document.querySelectorAll('a[href*="/snapshots/"]').length===1`)
 	revision.Store(1)
@@ -184,6 +197,10 @@ func TestSnapshotWorkflow(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		data, err := chromedp.Run(tab, chromedp.Screenshot(chromedp.CSS("iframe")))
+		if staleNode(err) && time.Now().Before(deadline) {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
 		if err != nil {
 			t.Fatal(err)
 		}

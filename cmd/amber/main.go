@@ -131,6 +131,7 @@ func serve(cfg config.Config) error {
 	}
 	defer proxy.Close()
 	capturer := snapshot.NewBrowser(cfg.ChromePath, cfg.UserAgent, policy, proxy)
+	capturer.ManageDownloads(ctx, cfg.DataDir, st.BrowserAutoDownload)
 	defer capturer.Close()
 	files, err := snapshot.NewFiles(cfg.DataDir)
 	if err != nil {
@@ -168,7 +169,7 @@ func serve(cfg config.Config) error {
 
 	srv := &http.Server{
 		Handler: httpapi.New(httpapi.Deps{
-			Store: st, Auth: authSvc, Runner: runner, Files: files, MinIntervalMinutes: minInterval,
+			Store: st, Auth: authSvc, Browser: capturer, Runner: runner, Files: files, MinIntervalMinutes: minInterval,
 			LLM: llmClient, LLMAPIKey: cfg.LLMAPIKey, ApplyProxy: applyProxy,
 		}, web.FS()),
 		ReadHeaderTimeout: 10 * time.Second,

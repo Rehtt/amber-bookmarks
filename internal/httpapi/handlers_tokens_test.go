@@ -26,6 +26,8 @@ func TestAPITokenAuthentication(t *testing.T) {
 	for _, route := range []struct{ method, path string }{
 		{"GET", "/api/bookmarks"},
 		{"GET", "/api/settings"},
+		{"GET", "/api/settings/browser"},
+		{"POST", "/api/settings/browser/download"},
 		{"GET", "/api/tokens"},
 		{"POST", "/api/tokens"},
 		{"DELETE", fmt.Sprintf("/api/tokens/%d", issued.ID)},

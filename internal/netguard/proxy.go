@@ -327,3 +327,6 @@ func (p *Proxy) writeDialError(w http.ResponseWriter, err error) {
 	}
 	http.Error(w, "无法连接目标", http.StatusBadGateway)
 }
+
+// Upstream 返回当前出站代理的只读地址。
+func (p *Proxy) Upstream() *url.URL { return p.upstream.Load() }

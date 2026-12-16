@@ -20,10 +20,11 @@ import (
 
 // Deps 是 handler 依赖的组件。
 type Deps struct {
-	Files  *snapshot.Files
-	Runner *jobs.Runner
-	Store  *store.Store
-	Auth   *auth.Service
+	Browser *snapshot.Browser
+	Files   *snapshot.Files
+	Runner  *jobs.Runner
+	Store   *store.Store
+	Auth    *auth.Service
 	// MinIntervalMinutes 是自动更新间隔的下限（分钟），0 表示默认的 60。开发模式下为 1。
 	MinIntervalMinutes int64
 	// LLM 用于“测试连接”。为 nil 时测试接口返回 503。
@@ -38,10 +39,11 @@ const appCSP = "default-src 'self'; img-src 'self' data:; frame-src 'self'; " +
 	"object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
 
 type server struct {
-	files  *snapshot.Files
-	runner *jobs.Runner
-	store  *store.Store
-	auth   *auth.Service
+	browser *snapshot.Browser
+	files   *snapshot.Files
+	runner  *jobs.Runner
+	store   *store.Store
+	auth    *auth.Service
 
 	minIntervalMinutes int64
 	llm                *llm.Client
@@ -57,7 +59,7 @@ type tokenRoute struct{ http.Handler }
 
 // New 返回完整的 HTTP handler。ui 是前端构建产物的根文件系统。
 func New(deps Deps, ui fs.FS) http.Handler {
-	s := &server{store: deps.Store, auth: deps.Auth, files: deps.Files, runner: deps.Runner,
+	s := &server{browser: deps.Browser, store: deps.Store, auth: deps.Auth, files: deps.Files, runner: deps.Runner,
 		minIntervalMinutes: deps.MinIntervalMinutes, llm: deps.LLM, llmAPIKey: deps.LLMAPIKey, applyProxy: deps.ApplyProxy,
 		uploadSlot: make(chan struct{}, 1), uploadLimit: maxUploadBytes}
 	if s.minIntervalMinutes <= 0 {
@@ -117,6 +119,8 @@ func New(deps Deps, ui fs.FS) http.Handler {
 
 	mux.Handle("GET /api/jobs", authed(s.handleListJobs))
 	mux.Handle("POST /api/jobs/{id}/retry", authed(s.handleRetryJob))
+	mux.Handle("GET /api/settings/browser", authed(s.handleBrowser))
+	mux.Handle("POST /api/settings/browser/download", authed(s.handleBrowser))
 	mux.Handle("GET /api/settings", authed(s.handleGetSettings))
 	mux.Handle("PUT /api/settings", authed(s.handlePutSettings))
 	mux.Handle("POST /api/settings/llm/test", authed(s.handleTestLLM))
